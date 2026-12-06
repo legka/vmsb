@@ -292,3 +292,31 @@ References: [Cloud Hypervisor](https://github.com/cloud-hypervisor/cloud-hypervi
 [WSL settings](https://learn.microsoft.com/en-us/windows/wsl/wsl-config),
 [cloud-init cleanup](https://docs.cloud-init.io/en/latest/reference/cli.html#clean),
 [Docker Ubuntu packages](https://docs.docker.com/engine/install/ubuntu/).
+
+## Local migration from the Kata spike
+
+The development host's existing VM is registered as `ubuntu-demo`, with the
+`ubuntu` golden image available for new clones and resets. Its updated disk was
+flattened and compared block-for-block with the original before the Kata tree was
+removed. The guest's machine identity, Docker identity, SSH host keys, and port
+22222 were preserved.
+
+```bash
+cd ~/github/legka/vmsb
+bin/vmsb list
+bin/vmsb ssh ubuntu-demo
+bin/vmsb stop ubuntu-demo
+bin/vmsb start ubuntu-demo
+```
+
+On that host, `~/.local/share/vmsb` links to this checkout's `.state/local`, which
+contains the live disks, golden image, runtime, firmware, and SSH keys. These are
+local data under the ignored `.state` directory; cloning the Git repository onto
+another computer requires installing the runtime and creating or transferring
+images as described above. The preserved `virtiofsd` binary is discovered in the
+runtime directory before system package paths.
+
+Original Cloud Hypervisor experiments and benchmark records are retained in
+`.state/history`. [Original cloning measurements](docs/clone-spike.md) summarize
+the measured results. Old scripts and command records there are historical; use
+`bin/vmsb` for VM lifecycle management.

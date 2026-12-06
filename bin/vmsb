@@ -127,7 +127,7 @@ def firmware():
 
 
 def vfs_binary():
-    candidates = [os.environ.get('VMSB_VIRTIOFSD'), shutil.which('virtiofsd'),
+    candidates = [os.environ.get('VMSB_VIRTIOFSD'), str(DATA/'runtime/virtiofsd'), shutil.which('virtiofsd'),
                   '/usr/libexec/virtiofsd', '/usr/lib/qemu/virtiofsd']
     for p in candidates:
         if p and os.access(p, os.X_OK):
