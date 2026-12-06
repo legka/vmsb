@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.venv/
+.state/
+*.qcow2
+*.img
+*.sock

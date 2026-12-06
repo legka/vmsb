@@ -1,0 +1,141 @@
+{
+  "platform": "Linux 7.0.0-44-generic",
+  "wsl": false,
+  "checks": {
+    "workspace_host_to_guest": true,
+    "workspace_guest_to_host": true,
+    "workspace_host_uid": true,
+    "docker_inside_vm": true,
+    "published_http": true,
+    "running_reset_refused": true,
+    "builder_workspace_not_in_template": true,
+    "new_revision_published": true,
+    "old_backing_unchanged": true,
+    "existing_clone_still_uses_old_revision": true,
+    "existing_clone_live_during_publish": true,
+    "reset_requires_explicit_discard": true,
+    "reset_uses_current_revision": true,
+    "updated_template_visible": true,
+    "old_system_disk_data_gone": true,
+    "workspace_survives_reset": true,
+    "machine_id_regenerated": true,
+    "ssh_host_key_regenerated": true,
+    "docker_after_reset": true,
+    "builder_mount_not_in_template": true,
+    "restart_preserves_identity": true,
+    "readonly_workspace_readable": true,
+    "old_clone_not_upgraded": true,
+    "readonly_workspace_enforced": true,
+    "dev_disk_check": true,
+    "old_disk_check": true,
+    "builder_disk_check": true,
+    "referenced_old_revision_retained": true,
+    "unused_old_revision_removed": true,
+    "workspace_survives_vm_removal": true
+  },
+  "timings": {
+    "doctor --workspace": [
+      0.145
+    ],
+    "image import": [
+      1.697
+    ],
+    "create dev": [
+      0.272
+    ],
+    "create builder": [
+      0.176
+    ],
+    "create old": [
+      0.16
+    ],
+    "start dev": [
+      17.026,
+      15.44,
+      13.601
+    ],
+    "ssh dev": [
+      0.388,
+      0.374,
+      0.387,
+      0.368,
+      1.795,
+      1.059,
+      0.364,
+      0.949,
+      0.375,
+      0.405,
+      0.373,
+      0.387,
+      0.372,
+      1.534,
+      0.396,
+      0.412
+    ],
+    "reset dev": [
+      0.067,
+      0.066,
+      0.124
+    ],
+    "rm dev": [
+      0.071
+    ],
+    "start builder": [
+      18.327
+    ],
+    "ssh builder": [
+      0.379
+    ],
+    "image seal": [
+      15.645
+    ],
+    "create plain": [
+      0.162
+    ],
+    "start plain": [
+      18.587
+    ],
+    "ssh plain": [
+      0.472
+    ],
+    "stop plain": [
+      14.561
+    ],
+    "rm plain": [
+      0.072
+    ],
+    "info dev": [
+      0.055,
+      0.058
+    ],
+    "stop dev": [
+      2.225,
+      2.249,
+      4.699,
+      0.061
+    ],
+    "start old": [
+      16.336
+    ],
+    "ssh old": [
+      0.393,
+      0.363,
+      0.377
+    ],
+    "stop old": [
+      4.63
+    ],
+    "image prune": [
+      0.067,
+      0.206
+    ],
+    "rm old": [
+      0.067
+    ],
+    "rm builder": [
+      0.065
+    ]
+  },
+  "virtiofsd": "virtiofsd 1.14.0",
+  "complete": true
+}

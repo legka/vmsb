@@ -1,0 +1,31 @@
+{
+  "platform": "native Linux x86-64; WSL not available on development host",
+  "runtime_installer": {
+    "passed": true,
+    "cloud_hypervisor": "v54.1",
+    "cloud_hypervisor_sha256": "f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933",
+    "firmware_release": "ch-97eeb7b09",
+    "firmware_sha256": "dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+  },
+  "ubuntu_fetch": {
+    "passed": true,
+    "source": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+    "verified_sha256": "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94"
+  },
+  "fresh_ubuntu_boot": {
+    "passed": true,
+    "user": "bench",
+    "kernel": "6.8.0-147-generic",
+    "root_filesystem": "ext4"
+  },
+  "docker_guest_installer": {
+    "passed": true,
+    "engine": "29.10.1",
+    "compose": "v5.8.1",
+    "hello_world": true
+  },
+  "host_package_installer": "syntax and shellcheck verified; not executed on development host",
+  "state_tests": {
+    "passed": 12
+  }
+}

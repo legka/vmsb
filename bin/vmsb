@@ -1,0 +1,775 @@
+#!/usr/bin/env python3
+"""Rootless Cloud Hypervisor VM management. Python 3.10+, Linux x86-64."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = Path(os.environ.get('VMSB_HOME', '~/.local/share/vmsb')).expanduser().resolve()
+TOKEN = hashlib.sha256(str(DATA).encode()).hexdigest()[:10]
+RUN = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / ('vmsb-' + TOKEN)
+REQUIRED = ['curl', 'qemu-img', 'cloud-localds', 'rootlesskit', 'slirp4netns', 'newuidmap',
+            'newgidmap', 'ip', 'iptables', 'nsenter', 'ssh', 'ssh-keygen', 'systemctl', 'systemd-run']
+
+
+class Error(Exception):
+    pass
+
+
+def call(args, *, check=True, capture=False, timeout=None, **kwargs):
+    p = subprocess.run([str(x) for x in args], text=True, capture_output=capture,
+                       timeout=timeout, **kwargs)
+    if check and p.returncode:
+        detail = (p.stderr or p.stdout or '').strip() if capture else ''
+        raise Error(f'{shlex.join([str(x) for x in args])} failed ({p.returncode})\n{detail}')
+    return p
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def save(path, value):
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(value, indent=2) + '\n')
+    tmp.replace(path)
+
+
+def name(value):
+    if not re.fullmatch(r'[a-z][a-z0-9-]{0,30}', value):
+        raise argparse.ArgumentTypeError('use 1–31 lowercase letters, digits, hyphens; start with a letter')
+    return value
+
+
+def safe_path(path):
+    # Cloud Hypervisor device arguments have their own comma-separated grammar.
+    p = Path(path).expanduser().resolve()
+    if any(c in str(p) for c in ',\n\r"'):
+        raise Error('paths must not contain commas, quotes, or newlines')
+    return p
+
+
+def init_dirs():
+    safe_path(DATA)
+    for d in (DATA, DATA/'images', DATA/'vms', DATA/'runtime'):
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+@contextlib.contextmanager
+def locked():
+    init_dirs()
+    with (DATA/'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def vm_dir(n):
+    return DATA/'vms'/name(n)
+
+
+def config(n):
+    p = vm_dir(n)/'config.json'
+    if (p.parent/'reset.old').exists():
+        raise Error(f'interrupted reset at {p.parent}/reset.old; see README recovery instructions')
+    if not p.exists():
+        raise Error(f'unknown VM: {n}')
+    return load(p)
+
+
+def image(n):
+    p = DATA/'images'/(name(n)+'.json')
+    if not p.exists():
+        raise Error(f'unknown image: {n}; use image fetch or image import')
+    return load(p)
+
+
+def unit(n):
+    return f'vmsb-{TOKEN}-{n}.service'
+
+
+def active(n):
+    state = call(['systemctl', '--user', 'show', unit(n), '-p', 'ActiveState', '--value'],
+                 check=False, capture=True).stdout.strip()
+    return state in ('active', 'activating', 'deactivating', 'reloading')
+
+
+def require_stopped(n):
+    if active(n):
+        raise Error(f'{n} is running or stopping; stop it first')
+
+
+def runtime_binary():
+    p = os.environ.get('VMSB_CH') or str(DATA/'runtime/cloud-hypervisor')
+    if not Path(p).is_file() or not os.access(p, os.X_OK):
+        raise Error('Cloud Hypervisor missing; run scripts/install-runtime.sh or set VMSB_CH')
+    return str(Path(p).resolve())
+
+
+def firmware():
+    p = Path(os.environ.get('VMSB_FIRMWARE', DATA/'runtime/CLOUDHV.fd')).resolve()
+    if not p.is_file():
+        raise Error('UEFI firmware missing; run scripts/install-runtime.sh or set VMSB_FIRMWARE')
+    return str(p)
+
+
+def vfs_binary():
+    candidates = [os.environ.get('VMSB_VIRTIOFSD'), shutil.which('virtiofsd'),
+                  '/usr/libexec/virtiofsd', '/usr/lib/qemu/virtiofsd']
+    for p in candidates:
+        if p and os.access(p, os.X_OK):
+            return str(Path(p).resolve())
+    raise Error('virtiofsd missing; install the virtiofsd package')
+
+
+def subid(kind):
+    import pwd
+    user = pwd.getpwuid(os.getuid()).pw_name
+    p = Path('/etc/sub'+kind)
+    for line in p.read_text().splitlines() if p.exists() else []:
+        fields = line.split(':')
+        if len(fields) == 3 and fields[0] in (user, str(os.getuid())) and int(fields[2]) >= 65536:
+            return int(fields[1])
+    raise Error(f'configure a nonoverlapping range of at least 65536 IDs in {p} for {user}')
+
+
+def check_host():
+    missing = [x for x in REQUIRED if not shutil.which(x)]
+    if missing:
+        raise Error('missing commands: '+', '.join(missing)+'; run scripts/install-host.sh')
+    if platform.machine() != 'x86_64':
+        raise Error('this initial implementation supports x86-64 hosts and amd64 images')
+    if not os.access('/dev/kvm', os.R_OK | os.W_OK):
+        raise Error('/dev/kvm must exist and be readable/writable; check WSL nested virtualization and kvm group')
+    # Check KVM itself rather than inferring support from CPU flags or permissions.
+    try:
+        with open('/dev/kvm', 'rb+', buffering=0) as dev:
+            if fcntl.ioctl(dev, 0xAE00, 0) != 12:  # KVM_GET_API_VERSION
+                raise Error('unsupported KVM API')
+            fd = fcntl.ioctl(dev, 0xAE01, 0)  # KVM_CREATE_VM
+            os.close(fd)
+    except OSError as exc:
+        raise Error(f'KVM cannot create a VM: {exc}') from exc
+    if not Path('/dev/net/tun').exists():
+        raise Error('/dev/net/tun is missing; check the WSL kernel TUN support')
+    if call(['systemctl', '--user', 'show-environment'], capture=True, check=False).returncode:
+        raise Error('systemd user manager unavailable; enable systemd in /etc/wsl.conf and restart WSL')
+    subid('uid')
+    subid('gid')
+    runtime_binary()
+    firmware()
+
+
+def doctor(args):
+    check_host()
+    call(['rootlesskit', '--net=slirp4netns', '--disable-host-loopback',
+          '--copy-up=/etc', 'true'], timeout=30, capture=True)
+    print('OK: KVM VM creation, TUN, systemd user services, subordinate IDs, and rootless networking')
+    print('Cloud Hypervisor:', runtime_binary())
+    print('Firmware:', firmware())
+    print('Data:', DATA)
+    if 'microsoft' in platform.release().lower():
+        print('WSL detected: store images under /home, and shut guests down before wsl --shutdown.')
+    if args.workspace:
+        print('virtiofsd:', vfs_binary())
+        print('Use a workspace owned by this user; guest UID/GID 1000 maps to the host owner.')
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def parse_publish(value):
+    m = re.fullmatch(r'(\d+):(\d+)(?:/(tcp|udp))?', value)
+    if not m or not 1024 <= int(m[1]) <= 65535 or not 1 <= int(m[2]) <= 65535:
+        raise argparse.ArgumentTypeError('use HOST_PORT:GUEST_PORT[/tcp|udp]; host port must be >=1024')
+    return {'host': int(m[1]), 'guest': int(m[2]), 'proto': m[3] or 'tcp'}
+
+
+def ssh_args(n, command=(), interactive=False):
+    opts = ['ssh', '-F', str(vm_dir(n)/'ssh.config')]
+    if not interactive:
+        opts += ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=2', '-o', 'ConnectionAttempts=1']
+    return opts + [n] + list(command)
+
+
+def ssh_config(n, cfg, directory):
+    # OpenSSH expands percent tokens and supports double-quoted paths.
+    def quote(p):
+        return '"'+str(p).replace('\\', '\\\\').replace('%', '%%')+'"'
+    (directory/'ssh.config').write_text(f'''Host {n}
+    HostName 127.0.0.1
+    Port {cfg['ssh_port']}
+    User {cfg['user']}
+    IdentityFile {quote(vm_dir(n)/'id_ed25519')}
+    IdentitiesOnly yes
+    UserKnownHostsFile {quote(vm_dir(n)/'known_hosts')}
+    StrictHostKeyChecking accept-new
+    LogLevel ERROR
+''')
+
+
+def write_seed(cfg, directory):
+    pub = (directory/'id_ed25519.pub').read_text().strip()
+    user_data = {
+        'hostname': cfg['name'], 'manage_etc_hosts': True,
+        'users': [{'name': cfg['user'], 'uid': 1000, 'groups': ['adm', 'sudo'],
+                   'shell': '/bin/bash', 'sudo': 'ALL=(ALL) NOPASSWD:ALL',
+                   'lock_passwd': True, 'ssh_authorized_keys': [pub]}],
+        'ssh_pwauth': False, 'disable_root': True, 'ssh_deletekeys': True,
+        'package_update': False, 'package_upgrade': False,
+        'runcmd': [['sh', '-c', f'if getent group docker >/dev/null; then usermod -aG docker {cfg["user"]}; fi']],
+    }
+    if cfg.get('workspace'):
+        user_data['mounts'] = [['workspace', '/workspace', 'virtiofs',
+                               'defaults'+(',ro' if cfg['workspace_readonly'] else ''), '0', '0']]
+    (directory/'user-data').write_text('#cloud-config\n'+json.dumps(user_data, indent=2)+'\n')
+    (directory/'meta-data').write_text(json.dumps({'instance-id': cfg['instance_id'],
+                                                  'local-hostname': cfg['name']}))
+    network = {'version': 2, 'ethernets': {'vm': {
+        'match': {'macaddress': cfg['mac']}, 'set-name': 'eth0',
+        'addresses': ['10.77.0.2/24'], 'routes': [{'to': 'default', 'via': '10.77.0.1'}],
+        'nameservers': {'addresses': ['10.0.2.3']}}}}
+    (directory/'network-config').write_text(json.dumps(network))
+    call(['cloud-localds', '-N', directory/'network-config', directory/'seed.img',
+          directory/'user-data', directory/'meta-data'], capture=True)
+    ssh_config(cfg['name'], cfg, directory)
+
+
+def new_disk(cfg, directory):
+    source = Path(cfg['image_path'])
+    if not source.exists():
+        raise Error(f'backing image missing: {source}')
+    call(['qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', source,
+          directory/'disk.qcow2'], capture=True)
+    call(['qemu-img', 'resize', directory/'disk.qcow2', cfg['disk_size']], capture=True)
+    # cloud-init grows the partition/filesystem at first boot.
+
+
+def create(args):
+    img = image(args.image)
+    d = vm_dir(args.name)
+    if d.exists():
+        raise Error(f'VM already exists: {args.name}')
+    workspace = None
+    if args.workspace:
+        workspace = safe_path(args.workspace)
+        if not workspace.is_dir():
+            raise Error('workspace must be an existing directory')
+        if workspace.stat().st_uid != os.getuid():
+            raise Error('workspace must be owned by the invoking user')
+    ports = args.publish
+    host_ports = [p['host'] for p in ports]
+    if len(host_ports) != len(set(host_ports)):
+        raise Error('duplicate published host ports')
+    port = args.ssh_port or free_port()
+    if port in host_ports:
+        raise Error('SSH port conflicts with a published port')
+    for other in (DATA/'vms').glob('*/config.json'):
+        c = load(other)
+        occupied = {c['ssh_port']} | {p['host'] for p in c['publish']}
+        if occupied & (set(host_ports) | {port}):
+            raise Error(f'port conflicts with VM {c["name"]}; choose another port')
+    cfg = {'name': args.name, 'image': args.image, 'image_path': img['path'],
+           'cpus': args.cpus, 'memory': args.memory, 'disk_size': args.disk_size,
+           'user': args.user, 'ssh_port': port, 'publish': ports,
+           'workspace': str(workspace) if workspace else None,
+           'workspace_readonly': args.workspace_readonly,
+           'mac': '02:'+':'.join(f'{b:02x}' for b in os.urandom(5)),
+           'instance_id': 'vmsb-'+str(uuid.uuid4())}
+    tmp = d.with_name('.creating-'+args.name)
+    if tmp.exists():
+        raise Error(f'incomplete creation exists at {tmp}; inspect and remove it before retrying')
+    tmp.mkdir(mode=0o700)
+    try:
+        call(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', tmp/'id_ed25519'])
+        new_disk(cfg, tmp)
+        write_seed(cfg, tmp)
+        save(tmp/'config.json', cfg)
+        tmp.rename(d)
+    except BaseException:
+        shutil.rmtree(tmp)
+        raise
+    print(f'Created {args.name}; start with: vmsb start {args.name}')
+
+
+def reset(args):
+    cfg = config(args.name)
+    require_stopped(args.name)
+    if not args.discard:
+        raise Error('reset discards the VM system disk; supply --discard (workspace is preserved)')
+    img = image(args.image or cfg['image'])
+    cfg.update(image=args.image or cfg['image'], image_path=img['path'],
+               instance_id='vmsb-'+str(uuid.uuid4()))
+    d = vm_dir(args.name)
+    tmp = d/'reset.new'
+    if tmp.exists():
+        raise Error(f'incomplete reset at {tmp}; inspect before retrying')
+    tmp.mkdir(mode=0o700)
+    try:
+        for f in ['id_ed25519', 'id_ed25519.pub']:
+            shutil.copy2(d/f, tmp/f)
+        new_disk(cfg, tmp)
+        write_seed(cfg, tmp)
+        # Keep the whole old generation until every replacement has succeeded.
+        # This also makes ordinary I/O failures and Ctrl-C recoverable.
+        save(tmp/'config.json', cfg)
+        files = ['disk.qcow2', 'seed.img', 'user-data', 'meta-data', 'network-config',
+                 'ssh.config', 'config.json', 'known_hosts']
+        backup = d/'reset.old'
+        if backup.exists():
+            raise Error(f'interrupted reset backup at {backup}; recover it before retrying')
+        backup.mkdir()
+        existed = {f: (d/f).exists() for f in files}
+        try:
+            for f in files:
+                if existed[f]:
+                    (d/f).replace(backup/f)
+            for f in files[:-1]:
+                (tmp/f).replace(d/f)
+        except BaseException:
+            for f in files:
+                if (backup/f).exists():
+                    (backup/f).replace(d/f)
+                elif not existed[f]:
+                    (d/f).unlink(missing_ok=True)
+            raise
+        finally:
+            # An uncatchable process/WSL termination leaves reset.old for recovery.
+            if (d/'config.json').exists() and all(not (backup/f).exists() for f in files):
+                backup.rmdir()
+        shutil.rmtree(backup, ignore_errors=True)
+    finally:
+        shutil.rmtree(tmp)
+    print(f'Reset {args.name} to current {cfg["image"]}; workspace preserved')
+
+
+def wait_ready(n, timeout):
+    deadline = time.monotonic()+timeout
+    while time.monotonic() < deadline:
+        if not active(n):
+            raise Error(f'{n} exited; inspect: vmsb logs {n}')
+        p = call(ssh_args(n, ['true']), check=False, capture=True, timeout=5)
+        if p.returncode == 0:
+            # cloud-init is finite, but polling allows early detection of VMM exit.
+            p = call(ssh_args(n, ['cloud-init status --format json']), check=False, capture=True, timeout=5)
+            try:
+                status = json.loads(p.stdout).get('status')
+            except ValueError:
+                status = None
+            if status == 'done' and p.returncode == 0:
+                return
+            if status in ('error', 'disabled', 'degraded done') or p.returncode == 2:
+                raise Error(f'{n}: cloud-init did not complete successfully: {p.stdout} {p.stderr}')
+        time.sleep(.4)
+    raise Error(f'{n}: readiness timed out after {timeout}s; VM left running; inspect vmsb logs/ssh')
+
+
+def start(args):
+    cfg = config(args.name)
+    check_host()
+    if active(args.name):
+        print(f'{args.name} is already running')
+        return
+    if cfg.get('workspace'):
+        binary = vfs_binary()
+        if cfg['workspace_readonly'] and '--readonly' not in call([binary, '--help'], capture=True).stdout:
+            raise Error('this virtiofsd lacks --readonly; use a newer daemon for a host-enforced read-only share')
+        if not Path(cfg['workspace']).is_dir():
+            raise Error('workspace directory no longer exists')
+    RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
+    t = time.monotonic()
+    envs = ['VMSB_HOME='+str(DATA)]
+    for key in ('VMSB_CH', 'VMSB_FIRMWARE', 'VMSB_VIRTIOFSD'):
+        if key in os.environ:
+            envs.append(key+'='+str(safe_path(os.environ[key])))
+    call(['systemctl', '--user', 'reset-failed', unit(args.name)], check=False, capture=True)
+    call(['systemd-run', '--user', '--quiet', '--collect', '--unit='+unit(args.name),
+          '--property=TimeoutStopSec=70', '--property=KillMode=mixed',
+          '--property=UMask=0077', '--', '/usr/bin/env', *envs, sys.executable,
+          str(Path(__file__).resolve()), '_run', args.name])
+    if not args.no_wait:
+        wait_ready(args.name, args.timeout)
+        elapsed = round(time.monotonic()-t, 3)
+        save(vm_dir(args.name)/'last-start.json', {'ready_seconds': elapsed, 'time': time.time()})
+        print(f'{args.name} ready in {elapsed}s; SSH port {cfg["ssh_port"]}')
+    else:
+        print(f'{args.name} starting')
+
+
+def stop_vm(n, force=False, timeout=60):
+    config(n)
+    if not active(n):
+        return
+    if force:
+        call(['systemctl', '--user', 'kill', '--kill-whom=all', '--signal=KILL', unit(n)], check=False)
+        call(['systemctl', '--user', 'stop', unit(n)], check=False)
+    else:
+        # Do not terminate the service until the guest has powered off.
+        # SSH can disconnect during poweroff, so wait for the unit regardless of its return code.
+        call(ssh_args(n, ['sudo -n poweroff']), check=False, capture=True, timeout=10)
+        deadline = time.monotonic()+timeout
+        while active(n) and time.monotonic() < deadline:
+            time.sleep(.25)
+        if active(n):
+            raise Error(f'{n} did not shut down; left running. Use stop --force only for a hard power cut.')
+
+
+def stop(args):
+    t = time.monotonic()
+    stop_vm(args.name, args.force, args.timeout)
+    print(f'{args.name} stopped in {time.monotonic()-t:.3f}s')
+
+
+def publish_image(label, source, replace=False, metadata=None):
+    manifest = DATA/'images'/(label+'.json')
+    if manifest.exists() and not replace:
+        raise Error(f'image {label} exists; use --replace to publish a new revision under this name')
+    revision = uuid.uuid4().hex[:16]
+    dest = DATA/'images'/f'{label}-{revision}.qcow2'
+    try:
+        call(['qemu-img', 'convert', '-f', 'qcow2', '-O', 'qcow2', source, dest])
+        call(['qemu-img', 'check', dest], capture=True)
+        dest.chmod(0o444)
+        meta = {'name': label, 'revision': revision, 'path': str(dest),
+                'created': time.time(), **(metadata or {})}
+        save(manifest, meta)  # Atomic pointer update; old revisions are immutable.
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    print(f'Published {label} ({revision}); existing clones keep their backing revision')
+
+
+def image_import(args):
+    source = safe_path(args.path)
+    if not source.is_file():
+        raise Error(f'image not found: {source}')
+    for registered in (DATA/'vms').glob('*/config.json'):
+        if source == registered.parent/'disk.qcow2':
+            require_stopped(registered.parent.name)
+    # External source images must be offline; qemu-img cannot detect every VMM.
+    publish_image(args.name, source, args.replace, {'source': str(source), 'generalized': False})
+    print('Imported as-is. Boot a builder and use image seal before cloning a previously used VM.')
+
+
+def image_fetch(args):
+    if (DATA/'images'/(args.name+'.json')).exists() and not args.replace:
+        raise Error('image exists; supply --replace')
+    url = 'https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img'
+    base = 'https://cloud-images.ubuntu.com/noble/current/'
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=DATA) as temp:
+        temp = Path(temp)
+        call(['curl', '--fail', '--location', '--retry', '3', '-o', temp/'ubuntu.img', url])
+        call(['curl', '--fail', '--location', '--retry', '3', '-o', temp/'SHA256SUMS', base+'SHA256SUMS'])
+        expected = None
+        for line in (temp/'SHA256SUMS').read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].lstrip('*') == 'noble-server-cloudimg-amd64.img':
+                expected = parts[0]
+        h = hashlib.sha256()
+        with (temp/'ubuntu.img').open('rb') as f:
+            for block in iter(lambda: f.read(4*1024**2), b''):
+                h.update(block)
+        if h.hexdigest() != expected:
+            raise Error('Ubuntu SHA256SUMS verification failed; retry in case current image changed during download')
+        publish_image(args.name, temp/'ubuntu.img', args.replace,
+                      {'source': url, 'source_sha256': expected, 'generalized': True})
+
+
+def image_seal(args):
+    cfg = config(args.vm)
+    if not active(args.vm):
+        raise Error('start the builder VM before sealing it')
+    if (DATA/'images'/(args.name+'.json')).exists() and not args.replace:
+        raise Error('image exists; supply --replace')
+    print(f'Cleaning identity in {args.vm} and shutting it down...', flush=True)
+    script = (ROOT/'scripts/generalize-guest.sh').read_text()
+    # Stage a real file: SSH stdin is not used as a shell script while programs run.
+    call(ssh_args(args.vm, ['cat > /tmp/vmsb-generalize.sh']),
+             input=script, capture=True, timeout=10)
+    # Schedule after SSH has returned, so disconnection cannot truncate cleanup.
+    call(ssh_args(args.vm, ['sudo -n systemd-run --quiet --on-active=2s --unit=vmsb-generalize '
+                            '/bin/bash /tmp/vmsb-generalize.sh '+shlex.quote(cfg['user'])]),
+         capture=True, timeout=10)
+    deadline = time.monotonic()+90
+    while active(args.vm) and time.monotonic() < deadline:
+        time.sleep(.5)
+    if active(args.vm):
+        raise Error('generalization did not power off the builder; inspect its journal before retrying')
+    # Success marker written only after cleanup; verify offline without remounting by
+    # recording success via the serial console before poweroff (supervisor captures it).
+    serial = vm_dir(args.vm)/'serial.log'
+    if 'VMSB_GENERALIZED_OK' not in serial.read_text(errors='replace'):
+        raise Error('builder exited without the generalization success marker; image was not published')
+    publish_image(args.name, vm_dir(args.vm)/'disk.qcow2', args.replace,
+                  {'source_vm': args.vm, 'generalized': True})
+    print('Builder is stopped. Reset it before reuse so its old identity cache is not mistaken for a fresh template.')
+
+
+def image_list(args):
+    for p in sorted((DATA/'images').glob('*.json')):
+        v = load(p)
+        print(f'{v["name"]:20} {v["revision"]}  {v["path"]}')
+
+
+def image_prune(args):
+    referenced = {load(p)['path'] for p in (DATA/'images').glob('*.json')}
+    referenced |= {load(p)['image_path'] for p in (DATA/'vms').rglob('config.json')}
+    for p in sorted((DATA/'images').glob('*.qcow2')):
+        if str(p) not in referenced:
+            print(('Removing ' if args.delete else 'Unused: ')+str(p))
+            if args.delete:
+                p.unlink()
+    if not args.delete:
+        print('Dry run; use --delete to remove unused revisions.')
+
+
+def list_vms(args):
+    print(f'{"NAME":20} {"STATE":9} {"IMAGE":16} {"SSH":6} WORKSPACE')
+    for p in sorted((DATA/'vms').glob('*/config.json')):
+        c = load(p)
+        current = image(c['image'])['path'] == c['image_path']
+        print(f'{c["name"]:20} {"running" if active(c["name"]) else "stopped":9} '
+              f'{c["image"]+("" if current else " (old)"):16} {c["ssh_port"]:<6} {c["workspace"] or "-"}')
+
+
+def remove(args):
+    config(args.name)
+    require_stopped(args.name)
+    if not args.discard:
+        raise Error('rm deletes the VM disk and keys; supply --discard (host workspace is preserved)')
+    shutil.rmtree(vm_dir(args.name))
+    print(f'Removed {args.name}; host workspace preserved')
+
+
+def terminate_process(p):
+    if p is not None and p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+def supervise(n):
+    """Run within a systemd user service; all children remain in its cgroup."""
+    cfg = config(n)
+    d = vm_dir(n)
+    r = RUN/n
+    r.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for p in (r/'ready', r/'vfs.sock', r/'api.sock'):
+        p.unlink(missing_ok=True)
+    shutil.rmtree(r/'rk', ignore_errors=True)
+    network = vfs = vmm = None
+    stopped = False
+
+    def on_signal(signum, frame):
+        nonlocal stopped
+        stopped = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    try:
+        net_script = r/'network.sh'
+        net_script.write_text('''#!/bin/sh
+set -eu
+export XTABLES_LOCKFILE="$(dirname "$0")/xtables.lock"
+ip tuntap add dev vmtap mode tap
+ip addr add 10.77.0.1/24 dev vmtap
+ip link set vmtap up
+sysctl -q -w net.ipv4.ip_forward=1
+iptables -t nat -A POSTROUTING -s 10.77.0.0/24 -o tap0 -j MASQUERADE
+touch "$(dirname "$0")/ready"
+exec sleep infinity
+''')
+        network = subprocess.Popen(['rootlesskit', '--state-dir='+str(r/'rk'),
+                                    '--net=slirp4netns', '--port-driver=builtin',
+                                    '--disable-host-loopback', '--copy-up=/etc', '--copy-up=/run',
+                                    '/bin/sh', str(net_script)])
+        deadline = time.monotonic()+25
+        while not (r/'ready').exists():
+            if stopped or network.poll() is not None or time.monotonic() > deadline:
+                raise Error('rootless networking failed; check subordinate IDs, TUN, iptables, and AppArmor')
+            time.sleep(.05)
+        pid = (r/'rk/child_pid').read_text().strip()
+        # curl speaks to RootlessKit's Unix HTTP API, including direct guest-IP forwarding.
+        mappings = [{'host': cfg['ssh_port'], 'guest': 22, 'proto': 'tcp'}]+cfg['publish']
+        for port in mappings:
+            body = json.dumps({'proto': port['proto'], 'parentIP': '127.0.0.1',
+                               'parentPort': port['host'], 'childIP': '10.77.0.2',
+                               'childPort': port['guest']})
+            call(['curl', '--fail', '-sS', '--unix-socket', r/'rk/api.sock', '-X', 'POST',
+                  '-H', 'Content-Type: application/json', '-d', body, 'http://rk/v1/ports'], capture=True)
+        enter = ['nsenter', '-U', '--preserve-credentials', '-m', '-n', '-t', pid, '--']
+        if cfg['workspace']:
+            binary = vfs_binary()
+            opts = [binary, '--shared-dir='+cfg['workspace'], '--socket-path='+str(r/'vfs.sock'),
+                    '--cache=never', '--inode-file-handles=never', '--sandbox=namespace']
+            if cfg['workspace_readonly']:
+                opts.append('--readonly')
+            help_text = call([binary, '--help'], capture=True).stdout
+            if '--translate-uid' in help_text:
+                # RootlessKit maps the host user to namespace root. Translate the
+                # guest's standard UID/GID 1000 to that namespace owner.
+                opts = enter+opts+['--translate-uid=map:1000:0:1', '--translate-gid=map:1000:0:1']
+            else:
+                # virtiofsd 1.10 (Ubuntu 24.04) performs mapping in its own user namespace.
+                opts += [f'--uid-map=:1000:{os.getuid()}:1:',
+                         f'--gid-map=:1000:{os.getgid()}:1:']
+            vfs_log = (d/'virtiofsd.log').open('w')
+            vfs = subprocess.Popen(opts, stdout=vfs_log, stderr=subprocess.STDOUT)
+            deadline = time.monotonic()+15
+            while not (r/'vfs.sock').exists():
+                if stopped or vfs.poll() is not None or time.monotonic() > deadline:
+                    raise Error('virtiofsd failed; see virtiofsd.log (check user namespaces/AppArmor)')
+                time.sleep(.05)
+        cmd = enter+[runtime_binary(), '--cpus', f'boot={cfg["cpus"]}',
+                     '--memory', 'size='+cfg['memory']+(',shared=on' if vfs else ''),
+                     '--firmware', firmware(), '--disk',
+                     'path='+str(d/'disk.qcow2')+',image_type=qcow2,backing_files=on',
+                     'path='+str(d/'seed.img')+',image_type=raw,readonly=on',
+                     '--net', 'tap=vmtap,mac='+cfg['mac'],
+                     '--serial', 'file='+str(d/'serial.log'), '--console', 'off',
+                     '--api-socket', str(r/'api.sock')]
+        if vfs:
+            cmd += ['--fs', 'tag=workspace,socket='+str(r/'vfs.sock')+',num_queues=1,queue_size=512']
+        save(d/'last-command.json', cmd)
+        # Truncate serial explicitly: stale success markers must never validate a later seal.
+        (d/'serial.log').write_text('')
+        with (d/'vmm.log').open('w') as log:
+            vmm = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+            while vmm.poll() is None:
+                if stopped:
+                    # External systemctl stop requests a graceful ACPI shutdown first.
+                    call(['curl', '--fail', '-sS', '--unix-socket', r/'api.sock', '-X', 'PUT',
+                          'http://localhost/api/v1/vm.power-button'], check=False, capture=True, timeout=5)
+                    try:
+                        vmm.wait(timeout=50)
+                    except subprocess.TimeoutExpired:
+                        raise Error('guest did not respond to ACPI shutdown; service stop forces termination')
+                    break
+                if network.poll() is not None or (vfs and vfs.poll() is not None):
+                    raise Error('VM helper exited unexpectedly')
+                time.sleep(.2)
+            if vmm.returncode:
+                raise Error(f'Cloud Hypervisor exited with {vmm.returncode}; inspect {d}/vmm.log')
+    finally:
+        terminate_process(vmm)
+        terminate_process(vfs)
+        terminate_process(network)
+        shutil.rmtree(r, ignore_errors=True)
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest='action', required=True)
+    s = sub.add_parser('doctor', help='check WSL/Linux prerequisites')
+    s.add_argument('--workspace', action='store_true'); s.set_defaults(func=doctor)
+    s = sub.add_parser('create', help='create a stopped VM overlay and cloud-init seed')
+    s.add_argument('name', type=name); s.add_argument('--image', type=name, default='ubuntu')
+    s.add_argument('--cpus', type=int, default=2); s.add_argument('--memory', default='2G')
+    s.add_argument('--disk-size', default='16G'); s.add_argument('--user', type=name, default='bench')
+    s.add_argument('--workspace'); s.add_argument('--workspace-readonly', action='store_true')
+    s.add_argument('--ssh-port', type=int); s.add_argument('--publish', type=parse_publish, action='append', default=[])
+    s.set_defaults(func=create)
+    s = sub.add_parser('start', help='start VM as a systemd user service and wait for cloud-init')
+    s.add_argument('name', type=name); s.add_argument('--no-wait', action='store_true')
+    s.add_argument('--timeout', type=int, default=180); s.set_defaults(func=start)
+    s = sub.add_parser('stop', help='graceful guest poweroff')
+    s.add_argument('name', type=name); s.add_argument('--force', action='store_true', help='hard power cut')
+    s.add_argument('--timeout', type=int, default=60); s.set_defaults(func=stop)
+    s = sub.add_parser('reset', help='replace stopped system disk with current golden revision')
+    s.add_argument('name', type=name); s.add_argument('--image', type=name)
+    s.add_argument('--discard', action='store_true'); s.set_defaults(func=reset)
+    s = sub.add_parser('rm', help='delete a stopped VM, retaining its host workspace')
+    s.add_argument('name', type=name); s.add_argument('--discard', action='store_true'); s.set_defaults(func=remove)
+    s = sub.add_parser('list'); s.set_defaults(func=list_vms)
+    s = sub.add_parser('info'); s.add_argument('name', type=name)
+    s.set_defaults(func=lambda a: print(json.dumps(config(a.name), indent=2)))
+    s = sub.add_parser('ssh-config'); s.add_argument('name', type=name)
+    s.set_defaults(func=lambda a: print((vm_dir(a.name)/'ssh.config').read_text(), end=''))
+    s = sub.add_parser('ssh'); s.add_argument('name', type=name)
+    s.add_argument('command', nargs=argparse.REMAINDER)
+    def ssh(a):
+        config(a.name)
+        command = a.command[1:] if a.command[:1] == ['--'] else a.command
+        if not active(a.name):
+            raise Error('VM is stopped')
+        # Match ssh's convention: trailing arguments form the remote shell command.
+        raise SystemExit(call(ssh_args(a.name, command, interactive=True), check=False).returncode)
+    s.set_defaults(func=ssh)
+    s = sub.add_parser('logs'); s.add_argument('name', type=name)
+    def logs(a):
+        config(a.name)
+        call(['journalctl', '--user', '-u', unit(a.name), '-n', '40', '--no-pager'], check=False)
+        for f in ('vmm.log', 'virtiofsd.log', 'serial.log'):
+            path = vm_dir(a.name)/f
+            if path.exists():
+                print('\n'+str(path)+':', flush=True)
+                print('\n'.join(path.read_text(errors='replace').splitlines()[-35:]))
+    s.set_defaults(func=logs)
+    s = sub.add_parser('image', help='fetch/import/seal golden images')
+    images = s.add_subparsers(dest='image_action', required=True)
+    i = images.add_parser('fetch', help='download official Ubuntu 24.04 cloud image; verify SHA256')
+    i.add_argument('name', type=name, nargs='?', default='ubuntu'); i.add_argument('--replace', action='store_true')
+    i.set_defaults(func=image_fetch)
+    i = images.add_parser('import', help='flatten an offline qcow2 disk; does not generalize it')
+    i.add_argument('name', type=name); i.add_argument('path'); i.add_argument('--replace', action='store_true')
+    i.set_defaults(func=image_import)
+    i = images.add_parser('seal', help='generalize running builder, power off, and publish standalone golden')
+    i.add_argument('name', type=name); i.add_argument('--from', dest='vm', required=True, type=name)
+    i.add_argument('--replace', action='store_true'); i.set_defaults(func=image_seal)
+    i = images.add_parser('list'); i.set_defaults(func=image_list)
+    i = images.add_parser('prune', help='list unused golden revisions; --delete removes them')
+    i.add_argument('--delete', action='store_true'); i.set_defaults(func=image_prune)
+    s = sub.add_parser('_run', help=argparse.SUPPRESS); s.add_argument('name', type=name)
+    s.set_defaults(func=lambda a: supervise(a.name))
+    return p
+
+
+def main():
+    os.umask(0o077)
+    args = parser().parse_args()
+    if os.getuid() == 0:
+        raise Error('run vmsb as your normal user; only install-host.sh needs sudo internally')
+    if args.action == 'create':
+        if args.cpus < 1 or not re.fullmatch(r'[1-9][0-9]*[MG]', args.memory):
+            raise Error('cpus must be positive; memory must be an integer followed by M or G')
+        if not re.fullmatch(r'[1-9][0-9]*[GT]', args.disk_size):
+            raise Error('disk-size must be an integer followed by G or T')
+        if args.ssh_port is not None and not 1024 <= args.ssh_port <= 65535:
+            raise Error('SSH port must be between 1024 and 65535')
+    # Interactive commands and supervisor must never hold the management lock.
+    if args.action in ('_run', 'ssh', 'logs', 'ssh-config', 'info'):
+        args.func(args)
+    else:
+        with locked():
+            args.func(args)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Error, OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        print(f'vmsb: {exc}', file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print('vmsb: interrupted; check list/logs for VM state', file=sys.stderr)
+        sys.exit(130)

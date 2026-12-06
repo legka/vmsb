@@ -1,0 +1,33 @@
+{
+  "platform": "Linux 7.0.0-44-generic",
+  "wsl": false,
+  "virtiofsd": "Ubuntu 24.04 virtiofsd 1.10.0-1ubuntu0.1",
+  "method": "Extracted official Ubuntu package, executed with the installed virtiofsd AppArmor profile; host packages were not changed.",
+  "checks": {
+    "workspace_host_to_guest": true,
+    "workspace_guest_to_host": true,
+    "workspace_host_uid": true,
+    "docker_inside_vm": true,
+    "published_http": true,
+    "running_reset_refused": true,
+    "builder_workspace_not_in_template": true,
+    "new_revision_published": true,
+    "old_backing_unchanged": true,
+    "existing_clone_still_uses_old_revision": true,
+    "existing_clone_live_during_publish": true,
+    "reset_requires_explicit_discard": true,
+    "reset_uses_current_revision": true,
+    "updated_template_visible": true,
+    "old_system_disk_data_gone": true,
+    "workspace_survives_reset": true,
+    "machine_id_regenerated": true,
+    "ssh_host_key_regenerated": true,
+    "docker_after_reset": true,
+    "builder_mount_not_in_template": true,
+    "restart_preserves_identity": true
+  },
+  "readonly_supported": false,
+  "readonly_request_refused_before_launch": true,
+  "readonly_error": "vmsb: this virtiofsd lacks --readonly; use a newer daemon for a host-enforced read-only share",
+  "notes": "Writable workspace, Docker, forwarding, template publication and reset passed. Full read-only share testing uses virtiofsd 1.14 in evidence.json."
+}
