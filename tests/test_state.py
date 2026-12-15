@@ -142,6 +142,20 @@ class StateTests(unittest.TestCase):
         v.image_prune(argparse.Namespace(delete=True))
         self.assertTrue(Path(old).exists())
 
+    def test_set_workspace_cache_updates_config_only_with_workspace(self):
+        d = self.make_vm()
+        args = argparse.Namespace(name='dev', workspace_cache='auto')
+        with patch.object(v, 'active', return_value=False):
+            with self.assertRaises(v.Error):
+                v.set_vm(args)
+            cfg = v.load(d/'config.json')
+            cfg['workspace'] = '/tmp/workspace'
+            v.save(d/'config.json', cfg)
+            v.set_vm(args)
+            self.assertEqual(v.config('dev')['workspace_cache'], 'auto')
+            with self.assertRaises(v.Error):
+                v.set_vm(argparse.Namespace(name='dev', workspace_cache=None))
+
     def test_seed_mount_is_optional_and_cloud_init_data_is_per_clone(self):
         if not shutil.which('cloud-localds'):
             self.skipTest('cloud-image-utils required')
@@ -172,6 +186,24 @@ class InputTests(unittest.TestCase):
         for invalid in ('/tmp/a,b', '/tmp/a\nb', '/tmp/a"b'):
             with self.assertRaises(v.Error):
                 v.safe_path(invalid)
+
+    def test_cache_mode_detection_reads_only_the_cache_option(self):
+        old = ('Options:\n      --cache <cache>  The caching policy (auto, always, never) [default: auto]\n'
+               '      --allow-mmap  Use with --cache={metadata, never}\n')
+        new = ('Options:\n      --cache <CACHE>\n          The caching policy (auto, always, never, metadata)\n'
+               '          \n          [default: auto]\n\n      --allow-mmap\n')
+        for mode in ('never', 'auto', 'always'):
+            self.assertTrue(v.cache_supported(old, mode))
+        self.assertFalse(v.cache_supported(old, 'metadata'))
+        self.assertTrue(v.cache_supported(new, 'metadata'))
+        self.assertFalse(v.cache_supported('Options:\n      --readonly\n', 'auto'))
+
+    def test_workspace_cache_choices(self):
+        args = v.parser().parse_args(['create', 'dev', '--workspace', '/tmp', '--workspace-cache', 'auto'])
+        self.assertEqual(args.workspace_cache, 'auto')
+        self.assertIsNone(v.parser().parse_args(['create', 'dev']).workspace_cache)
+        with self.assertRaises(SystemExit), patch('sys.stderr'):
+            v.parser().parse_args(['create', 'dev', '--workspace-cache', 'sometimes'])
 
     def test_port_validation(self):
         self.assertEqual(v.parse_publish('8080:80'), {'host': 8080, 'guest': 80, 'proto': 'tcp'})

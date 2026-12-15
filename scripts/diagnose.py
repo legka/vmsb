@@ -649,6 +649,9 @@ class VMRun:
             self.workspace = self.home/'workspace'
             self.workspace.mkdir(mode=0o700)
             create += ['--workspace', str(self.workspace)]
+            if a.workspace_cache:
+                create += ['--workspace-cache', a.workspace_cache]
+            res['workspace_cache'] = a.workspace_cache or 'never'
         _, res['create_s'] = self.vmsb(*create)
         res['create_s'] = rnd(res['create_s'])
 
@@ -1024,7 +1027,9 @@ def findings(r, base=None):
             add('warn', f'{label} 4k sync write takes {v} ms: fsync-heavy work (apt, dpkg, Docker) will crawl.')
     ve, vf = get(r, 'vm.bench.small_files_ext4.stat_us'), get(r, 'vm.bench.small_files_virtiofs.stat_us')
     if ve and vf and vf > max(ve, 1)*10:
-        add('warn', f'virtio-fs stat is {vf} us vs {ve} us on guest ext4 (--cache=never makes every lookup a round trip).')
+        mode = get(r, 'vm.workspace_cache', 'never')
+        add('warn', f'virtio-fs stat is {vf} us vs {ve} us on guest ext4 (workspace cache {mode}'
+                    + ('; every lookup is a host round trip, try --workspace-cache auto' if mode == 'never' else '') + ').')
     for label, path in BUILD_CASES:
         if get(r, path+'.error'):
             add('critical', f'Build ({label}) failed: {get(r, path+".error")}; see log_tail in the JSON report.')
@@ -1146,6 +1151,8 @@ def main():
     ap.add_argument('--skip-vm', action='store_true', help='host-side measurements only')
     ap.add_argument('--skip-network', action='store_true', help='no DNS/download tests')
     ap.add_argument('--no-workspace', action='store_true', help='boot without a virtio-fs workspace')
+    ap.add_argument('--workspace-cache', choices=['never', 'metadata', 'auto', 'always'],
+                    help='virtio-fs cache mode for the diagnostic VM (default: vmsb default, never)')
     ap.add_argument('--url', default=DEFAULT_URL, help='download test URL; 32 MiB range is fetched')
     ap.add_argument('--keep', action='store_true', help='keep the stopped diagnostic VM directory')
     ap.add_argument('--output', help='JSON report path (default: ./vmsb-diagnose-HOST-TIME.json)')

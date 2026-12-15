@@ -186,6 +186,21 @@ Ubuntu 24.04 1.10 package). Startup refuses this option with an older daemon rat
 than relying only on a guest-side mount flag that guest root could undo. Use one
 workspace per independent sandbox.
 
+Guest caching of the share is set with `--workspace-cache` at creation, or later
+with `vmsb set dev --workspace-cache auto`, which takes effect at the next start:
+
+| Mode | Guest caches | Host-side edits seen in the guest | Speed |
+|---|---|---|---|
+| `never` (default) | nothing | immediately | slowest: every lookup, stat and read is a host round trip |
+| `metadata` | attributes and lookups (no expiry), never data | content yes; new, renamed or resized files may be missed | faster metadata |
+| `auto` | attributes for about 1 s; data while a file is open | within about 1 s; file contents on the next open | good for editing on the host and building in the guest |
+| `always` | everything, without expiry | possibly never | fastest; only when the guest alone changes the directory |
+
+Guest-side writes always reach the host. `metadata` needs a virtiofsd newer than 1.10;
+Ubuntu 24.04's packaged 1.10 offers `never`, `auto` and `always`, and `start` refuses
+a mode the installed daemon lacks. For heavy builds, keeping sources and build output
+on the guest disk is still faster than any share mode.
+
 The Ubuntu 24.04 virtiofsd 1.10 package uses its own user namespace and a single
 owner mapping. Newer virtiofsd versions that support UID translation run inside the
 RootlessKit namespace. Files belonging to other guest users and changing ownership
@@ -292,6 +307,8 @@ cloned at its committed HEAD, without uncommitted changes. When a project has bo
 Maven and Gradle builds, Maven is used, unless you pass `--build-tool gradle`. Build mode
 defaults to up to 4 vCPUs, 6 GiB RAM (4 GiB if the host is short), and a 32 GiB disk.
 Use `--build-bench` instead of `--build-only` to run the full diagnosis as well.
+Add `--workspace-cache MODE` to measure the share with another cache mode, for example
+`--build-only --build-cases virtiofs --workspace-cache auto`.
 
 If `/dev/kvm` is absent or KVM VM creation fails, investigate Windows, firmware/CPU
 virtualization, nested virtualization policy, and the running WSL kernel. If TUN,

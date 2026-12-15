@@ -22,6 +22,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get('VMSB_HOME', '~/.local/share/vmsb')).expanduser().resolve()
 TOKEN = hashlib.sha256(str(DATA).encode()).hexdigest()[:10]
 RUN = Path(os.environ.get('XDG_RUNTIME_DIR', f'/run/user/{os.getuid()}')) / ('vmsb-' + TOKEN)
+# virtio-fs guest caching (virtiofsd --cache). never: always ask the host; metadata: cache
+# attributes and lookups, never data; auto: short-lived metadata, data cached while open
+# (close-to-open); always: cache everything without expiry (host-side edits may stay invisible).
+CACHE_MODES = ('never', 'metadata', 'auto', 'always')
 REQUIRED = ['curl', 'qemu-img', 'cloud-localds', 'rootlesskit', 'slirp4netns', 'newuidmap',
             'newgidmap', 'ip', 'iptables', 'nsenter', 'ssh', 'ssh-keygen', 'systemctl', 'systemd-run']
 
@@ -133,6 +137,12 @@ def vfs_binary():
         if p and os.access(p, os.X_OK):
             return str(Path(p).resolve())
     raise Error('virtiofsd missing; install the virtiofsd package')
+
+
+def cache_supported(help_text, mode):
+    """True if virtiofsd's --cache option lists mode (Ubuntu 24.04's 1.10 lacks metadata)."""
+    m = re.search(r'^\s*--cache\b(.*?)(?=\n\s*-{1,2}[a-z]|\Z)', help_text, re.S | re.M)
+    return bool(m) and re.search(r'\b'+re.escape(mode)+r'\b', m.group(1)) is not None
 
 
 def subid(kind):
@@ -273,6 +283,8 @@ def create(args):
             raise Error('workspace must be an existing directory')
         if workspace.stat().st_uid != os.getuid():
             raise Error('workspace must be owned by the invoking user')
+    elif args.workspace_cache:
+        raise Error('--workspace-cache requires --workspace')
     ports = args.publish
     host_ports = [p['host'] for p in ports]
     if len(host_ports) != len(set(host_ports)):
@@ -290,6 +302,7 @@ def create(args):
            'user': args.user, 'ssh_port': port, 'publish': ports,
            'workspace': str(workspace) if workspace else None,
            'workspace_readonly': args.workspace_readonly,
+           'workspace_cache': args.workspace_cache or 'never',
            'mac': '02:'+':'.join(f'{b:02x}' for b in os.urandom(5)),
            'instance_id': 'vmsb-'+str(uuid.uuid4())}
     tmp = d.with_name('.creating-'+args.name)
@@ -388,8 +401,13 @@ def start(args):
         return
     if cfg.get('workspace'):
         binary = vfs_binary()
-        if cfg['workspace_readonly'] and '--readonly' not in call([binary, '--help'], capture=True).stdout:
+        help_text = call([binary, '--help'], capture=True).stdout
+        if cfg['workspace_readonly'] and '--readonly' not in help_text:
             raise Error('this virtiofsd lacks --readonly; use a newer daemon for a host-enforced read-only share')
+        mode = cfg.get('workspace_cache', 'never')
+        if not cache_supported(help_text, mode):
+            raise Error(f'this virtiofsd does not support --cache={mode}; '
+                        f'choose another mode with: vmsb set {args.name} --workspace-cache auto')
         if not Path(cfg['workspace']).is_dir():
             raise Error('workspace directory no longer exists')
     RUN.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -410,6 +428,18 @@ def start(args):
         print(f'{args.name} ready in {elapsed}s; SSH port {cfg["ssh_port"]}')
     else:
         print(f'{args.name} starting')
+
+
+def set_vm(args):
+    cfg = config(args.name)
+    if args.workspace_cache is None:
+        raise Error('nothing to change; supply --workspace-cache')
+    if not cfg.get('workspace'):
+        raise Error('VM has no workspace; recreate it with --workspace')
+    cfg['workspace_cache'] = args.workspace_cache
+    save(vm_dir(args.name)/'config.json', cfg)
+    print(f'{args.name}: workspace cache {args.workspace_cache}'
+          + ('; takes effect at the next start' if active(args.name) else ''))
 
 
 def stop_vm(n, force=False, timeout=60):
@@ -621,7 +651,8 @@ exec sleep infinity
         if cfg['workspace']:
             binary = vfs_binary()
             opts = [binary, '--shared-dir='+cfg['workspace'], '--socket-path='+str(r/'vfs.sock'),
-                    '--cache=never', '--inode-file-handles=never', '--sandbox=namespace']
+                    '--cache='+cfg.get('workspace_cache', 'never'), '--inode-file-handles=never',
+                    '--sandbox=namespace']
             if cfg['workspace_readonly']:
                 opts.append('--readonly')
             help_text = call([binary, '--help'], capture=True).stdout
@@ -687,11 +718,17 @@ def parser():
     s.add_argument('--cpus', type=int, default=2); s.add_argument('--memory', default='2G')
     s.add_argument('--disk-size', default='16G'); s.add_argument('--user', type=name, default='bench')
     s.add_argument('--workspace'); s.add_argument('--workspace-readonly', action='store_true')
+    s.add_argument('--workspace-cache', choices=CACHE_MODES,
+                   help='virtio-fs guest caching (default never: host edits visible at once, slowest)')
     s.add_argument('--ssh-port', type=int); s.add_argument('--publish', type=parse_publish, action='append', default=[])
     s.set_defaults(func=create)
     s = sub.add_parser('start', help='start VM as a systemd user service and wait for cloud-init')
     s.add_argument('name', type=name); s.add_argument('--no-wait', action='store_true')
     s.add_argument('--timeout', type=int, default=180); s.set_defaults(func=start)
+    s = sub.add_parser('set', help='change settings of an existing VM (applied at next start)')
+    s.add_argument('name', type=name)
+    s.add_argument('--workspace-cache', choices=CACHE_MODES, help='virtio-fs guest caching mode')
+    s.set_defaults(func=set_vm)
     s = sub.add_parser('stop', help='graceful guest poweroff')
     s.add_argument('name', type=name); s.add_argument('--force', action='store_true', help='hard power cut')
     s.add_argument('--timeout', type=int, default=60); s.set_defaults(func=stop)
