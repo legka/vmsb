@@ -266,6 +266,33 @@ boot phases, idle host CPU, and guest disk, virtio-fs and network. It prints a t
 with ratios against the native i7-6700K baseline, plus findings, and writes a JSON
 report. Use `--skip-vm` for host-only checks, and `--skip-network` offline.
 
+To find out whether real builds are fast enough, time a Java build three ways: on
+the host, in the guest on its own ext4 disk, and in the guest from the virtio-fs
+workspace:
+
+```bash
+python3 scripts/diagnose.py --build-only                        # spring-petclinic (Maven)
+python3 scripts/diagnose.py --build-only --build-project ~/src/myapp
+python3 scripts/diagnose.py --build-only --build-project https://example.com/repo.git \
+  --build-cmd './gradlew --no-daemon -q assemble' --clean-cmd './gradlew --no-daemon -q clean'
+```
+
+Each case runs three phases:
+- `cold`: the first build, including wrapper and dependency downloads.
+- `warm`: a rebuild after `clean`, with warm caches.
+- `noop`: an up-to-date build.
+
+Each case keeps its own Gradle/Maven caches. The host build is pinned with `taskset`
+to the guest's vCPU count, so the ratios isolate the cost of virtualization.
+
+The guest gets the JDK from `--jdk-package` (default `openjdk-21-jdk-headless`, installed
+with apt in the throwaway VM). The host uses the same major JDK version from
+`/usr/lib/jvm` when it is installed, or `--host-java-home`. A local git repository is
+cloned at its committed HEAD, without uncommitted changes. When a project has both
+Maven and Gradle builds, Maven is used, unless you pass `--build-tool gradle`. Build mode
+defaults to up to 4 vCPUs, 6 GiB RAM (4 GiB if the host is short), and a 32 GiB disk.
+Use `--build-bench` instead of `--build-only` to run the full diagnosis as well.
+
 If `/dev/kvm` is absent or KVM VM creation fails, investigate Windows, firmware/CPU
 virtualization, nested virtualization policy, and the running WSL kernel. If TUN,
 KVM, or required iptables kernel features are absent, apt packages alone may not

@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import socket
 import statistics
@@ -418,8 +419,8 @@ def parse_net(out):
     return r
 
 
-def host_sh(script, *args, timeout=300):
-    rc, out, err, secs = run(['bash', '-s', '--', *args], input=script, timeout=timeout)
+def host_sh(script, *args, timeout=300, prefix=()):
+    rc, out, err, secs = run([*prefix, 'bash', '-s', '--', *args], input=script, timeout=timeout)
     if rc not in (0,) and not out:
         raise RuntimeError(f'host script failed ({rc}): {err.strip()[:300]}')
     return out
@@ -447,6 +448,99 @@ def network_slirp(url):
     r = parse_net(out)
     r['namespace_total_s'] = rnd(secs)
     return r
+
+
+# ---------------------------------------------------------------- build benchmark
+
+PETCLINIC = 'https://github.com/spring-projects/spring-petclinic.git'
+
+# Args: project dir, private cache dir, JAVA_HOME (may be empty), phase name, build command.
+# Every case gets its own Gradle/Maven caches so each cold build downloads dependencies.
+BUILD_SH = r'''
+set -u; export LC_ALL=C
+dir="$1"; cache="$2"; jh="$3"; phase="$4"; cmd="$5"
+mkdir -p "$cache"; cd "$dir" || exit 1
+if [ -n "$jh" ]; then export JAVA_HOME="$jh" PATH="$jh/bin:$PATH"; fi
+export GRADLE_USER_HOME="$cache/gradle" MAVEN_USER_HOME="$cache/m2home"
+export MAVEN_OPTS="-Dmaven.repo.local=$cache/m2"
+s=$(date +%s%N); bash -c "$cmd" > "$cache/$phase.log" 2>&1; rc=$?; e=$(date +%s%N)
+echo "result $phase $rc $(( (e-s)/1000000 ))"
+if [ $rc -ne 0 ]; then tail -25 "$cache/$phase.log" | sed 's/^/log /'; fi
+'''
+
+
+def build_commands(src, a):
+    """Return (build, clean, tool) for the project; tool 'maven-system' needs mvn installed."""
+    if a.build_cmd:
+        return a.build_cmd, a.clean_cmd or '', 'custom'
+    has_maven = (src/'mvnw').exists() or (src/'pom.xml').exists()
+    # With both present, Maven wins: Gradle builds often pin a toolchain JDK that may not be installed.
+    if (src/'gradlew').exists() and (a.build_tool == 'gradle' or (a.build_tool is None and not has_maven)):
+        g = './gradlew --no-daemon --console=plain -q'
+        return f'{g} {"build" if a.build_tests else "assemble"}', f'{g} clean', 'gradle'
+    if has_maven and a.build_tool in (None, 'maven'):
+        m = './mvnw' if (src/'mvnw').exists() else 'mvn'
+        goals = 'package' if a.build_tests else '-DskipTests package'
+        return f'{m} -B -q {goals}', f'{m} -B -q clean', 'maven' if m == './mvnw' else 'maven-system'
+    raise RuntimeError('cannot detect a Gradle wrapper or Maven project; pass --build-cmd (and --clean-cmd)')
+
+
+def prepare_project(spec, dest):
+    """Clone a URL (shallow) or a local git repo (committed HEAD); copy a plain directory without outputs."""
+    local = Path(spec).expanduser()
+    if local.is_dir() and not (local/'.git').exists():
+        shutil.copytree(local, dest, symlinks=True, ignore=shutil.ignore_patterns('build', 'target', '.gradle'))
+        return
+    cmd = (['git', 'clone', '-q', '--no-hardlinks', str(local.resolve()), str(dest)] if local.is_dir()
+           else ['git', 'clone', '-q', '--depth', '1', spec, str(dest)])
+    rc, _, err, _ = run(cmd, timeout=1800)
+    if rc:
+        raise RuntimeError(f'git clone failed: {err.strip()[:300]}')
+
+
+def java_version(java):
+    rc, out, err, _ = run([java, '-version'], timeout=30)
+    return (err or out).strip().splitlines()[0] if rc == 0 else None
+
+
+def run_phases(runner, d, cache, jh, build, clean, timeout):
+    """cold: first build incl. wrapper/dependency downloads; warm: rebuild after clean with warm caches;
+    noop: repeat build with everything up to date (dominated by file stats and hashing)."""
+    out = {}
+    for phase, cmd in (('cold', build), ('clean', clean), ('warm', build), ('noop', build)):
+        if not cmd:
+            continue
+        log(f'  {phase} ...')
+        text = runner(BUILD_SH, d, cache, jh, phase, cmd, timeout=timeout)
+        m = re.search(r'^result \S+ (\d+) (\d+)$', text, re.M)
+        if not m:
+            out['error'] = f'{phase}: no result ({text.strip()[-200:]})'
+            break
+        out[f'{phase}_s'] = rnd(int(m.group(2))/1000, 2)
+        if m.group(1) != '0':
+            out['error'] = f'{phase} failed with exit {m.group(1)}'
+            out['log_tail'] = [l[4:] for l in text.splitlines() if l.startswith('log ')]
+            break
+    return out
+
+
+def host_build(project, workdir, spec):
+    d = workdir/'build-host'
+    shutil.copytree(project, d/'src', symlinks=True)
+    n, cpus = os.cpu_count() or 1, spec['cpus']
+    # Give the host the same CPU count as the guest so the ratio isolates virtualization cost.
+    prefix = ['taskset', '-c', f'0-{cpus-1}'] if cpus < n and shutil.which('taskset') else []
+    res = {'cpus': cpus if prefix else n, 'pinned': bool(prefix)}
+    java = str(Path(spec['host_java_home'])/'bin'/'java') if spec['host_java_home'] else shutil.which('java')
+    if not java or not os.access(java, os.X_OK):
+        raise RuntimeError(f'no JDK on the host; install {spec["jdk_package"]} or pass --host-java-home')
+
+    def runner(script, *args, timeout):
+        return host_sh(script, *args, timeout=timeout, prefix=prefix)
+    res.update(run_phases(runner, str(d/'src'), str(d/'cache'), spec['host_java_home'],
+                          spec['build_cmd'], spec['clean_cmd'], spec['timeout']))
+    shutil.rmtree(d, ignore_errors=True)
+    return res
 
 
 # ---------------------------------------------------------------- VM run
@@ -514,6 +608,7 @@ class VMRun:
         self.vmdir = self.home/'vms'/VM
         self.workspace = None
         self.started = False
+        self.build_spec = None
 
     def vmsb(self, *a, timeout=300):
         rc, out, err, secs = run([sys.executable, VMSB, *a], env=self.env, timeout=timeout)
@@ -521,9 +616,12 @@ class VMRun:
             raise RuntimeError(f'vmsb {" ".join(map(str, a))} failed: {(err or out).strip()[:400]}')
         return out, secs
 
+    def ssh_cmd(self, command):
+        return ['ssh', '-F', str(self.vmdir/'ssh.config'), '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
+                VM, command]
+
     def ssh(self, command, input=None, timeout=300):
-        return run(['ssh', '-F', self.vmdir/'ssh.config', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
-                    VM, command], input=input, timeout=timeout)
+        return run(self.ssh_cmd(command), input=input, timeout=timeout)
 
     def gsh(self, script, *args, timeout=300):
         quoted = ' '.join("'"+a.replace("'", "'\\''")+"'" for a in args)
@@ -545,6 +643,8 @@ class VMRun:
         (self.home/'images'/f'{a.image}.json').write_text(json.dumps(img))
         res['image'] = {'name': a.image, 'path': img['path'], **mount_fstype(img['path'])}
         create = ['create', VM, '--image', a.image, '--cpus', str(a.cpus), '--memory', a.memory]
+        if a.disk_size:
+            create += ['--disk-size', a.disk_size]
         if not a.no_workspace:
             self.workspace = self.home/'workspace'
             self.workspace.mkdir(mode=0o700)
@@ -617,6 +717,12 @@ class VMRun:
             if u1 is not None and u2 is not None:
                 res['idle_service_cpu_pct'] = rnd((u2-u1)/1e6/(t2-t1)*100, 1)
 
+        if self.build_spec:
+            res['build'] = self.build_bench()
+        if a.build_only:
+            res['stop_s'] = rnd(self.vmsb('stop', VM, timeout=120)[1])
+            self.started = False
+            return res
         log('guest benchmarks ...')
         g = {}
         rc, out, err, _ = self.ssh('python3 -', input=CPU_PY, timeout=300)
@@ -641,6 +747,66 @@ class VMRun:
         res['stop_s'] = rnd(self.vmsb('stop', VM, timeout=120)[1])
         self.started = False
         return res
+
+    def push_tree(self, src, dest):
+        t = time.monotonic()
+        q = shlex.quote(dest)
+        tar = subprocess.Popen(['tar', '-C', str(src), '-cf', '-', '.'], stdout=subprocess.PIPE)
+        p = subprocess.run(self.ssh_cmd(f'rm -rf {q} && mkdir -p {q} && tar -C {q} -xf -'),
+                           stdin=tar.stdout, capture_output=True, timeout=1800)
+        tar.stdout.close()
+        tar.wait()
+        if p.returncode or tar.returncode:
+            raise RuntimeError(f'copy into guest failed: {p.stderr.decode(errors="replace")[-300:]}')
+        return time.monotonic()-t
+
+    def build_bench(self):
+        spec, a, out = self.build_spec, self.args, {}
+        jh = spec['guest_java_home']
+        log('guest build setup: installing the JDK if missing (not part of build timings) ...')
+        need = [spec['jdk_package']] + (['maven'] if spec['tool'] == 'maven-system' else [])
+        check = f'[ -x {jh}/bin/javac ]' if jh else 'command -v javac >/dev/null'
+        if spec['tool'] == 'maven-system':
+            check += ' && command -v mvn >/dev/null'
+        setup = f'''set -e; export DEBIAN_FRONTEND=noninteractive
+if ! {{ {check}; }}; then
+  sudo -n apt-get update -qq
+  sudo -n -E apt-get install -y -qq --no-install-recommends {' '.join(map(shlex.quote, need))} >/dev/null
+fi
+echo "java $({jh + '/bin/' if jh else ''}java -version 2>&1 | head -1)"
+echo "home $HOME"
+'''
+        rc, o, e, secs = self.ssh('bash -s', input=setup, timeout=1800)
+        if rc:
+            return {'error': f'guest JDK setup failed: {(e or o).strip()[-300:]}'}
+        out['setup_s'] = rnd(secs, 1)
+        fields = dict(l.split(' ', 1) for l in o.strip().splitlines() if ' ' in l)
+        out['java'], home = fields.get('java'), fields.get('home', '/tmp')
+        if 'ext4' in spec['cases']:
+            log('guest build: sources on the guest ext4 disk ...')
+            c = {}
+            try:
+                c['copy_s'] = rnd(self.push_tree(spec['project'], f'{home}/bench-ext4/src'), 2)
+                c.update(run_phases(self.gsh, f'{home}/bench-ext4/src', f'{home}/bench-ext4/cache', jh,
+                                    spec['build_cmd'], spec['clean_cmd'], spec['timeout']))
+            except Exception as exc:
+                c['error'] = f'{type(exc).__name__}: {exc}'
+            out['ext4'] = c
+        if 'virtiofs' in spec['cases']:
+            log('guest build: sources on the /workspace virtio-fs share (caches on guest disk) ...')
+            c = {}
+            try:
+                if not self.workspace:
+                    raise RuntimeError('no workspace (--no-workspace)')
+                t = time.monotonic()
+                shutil.copytree(spec['project'], self.workspace/'src', symlinks=True)
+                c['copy_s'] = rnd(time.monotonic()-t, 2)
+                c.update(run_phases(self.gsh, '/workspace/src', f'{home}/bench-virtiofs/cache', jh,
+                                    spec['build_cmd'], spec['clean_cmd'], spec['timeout']))
+            except Exception as exc:
+                c['error'] = f'{type(exc).__name__}: {exc}'
+            out['virtiofs'] = c
+        return out
 
     def guest_facts(self):
         f = {}
@@ -740,7 +906,19 @@ HEADLINE = [
     ('network.host.download.mbps', 'Download: host', 'Mbit/s'),
     ('network.slirp.download.mbps', 'Download: slirp4netns namespace', 'Mbit/s'),
     ('vm.network.download.mbps', 'Download: guest', 'Mbit/s'),
+    ('vm.build.setup_s', 'Build: guest JDK install (apt via slirp)', 's'),
+    ('build.host.cold_s', 'Build: host cold (incl. downloads)', 's'),
+    ('vm.build.ext4.cold_s', 'Build: guest ext4 cold', 's'),
+    ('vm.build.virtiofs.cold_s', 'Build: guest virtio-fs cold', 's'),
+    ('build.host.warm_s', 'Build: host clean rebuild', 's'),
+    ('vm.build.ext4.warm_s', 'Build: guest ext4 clean rebuild', 's'),
+    ('vm.build.virtiofs.warm_s', 'Build: guest virtio-fs clean rebuild', 's'),
+    ('build.host.noop_s', 'Build: host up-to-date build', 's'),
+    ('vm.build.ext4.noop_s', 'Build: guest ext4 up-to-date build', 's'),
+    ('vm.build.virtiofs.noop_s', 'Build: guest virtio-fs up-to-date build', 's'),
 ]
+
+BUILD_CASES = (('host', 'build.host'), ('guest ext4', 'vm.build.ext4'), ('guest virtio-fs', 'vm.build.virtiofs'))
 
 
 def fmt(v):
@@ -847,6 +1025,31 @@ def findings(r, base=None):
     ve, vf = get(r, 'vm.bench.small_files_ext4.stat_us'), get(r, 'vm.bench.small_files_virtiofs.stat_us')
     if ve and vf and vf > max(ve, 1)*10:
         add('warn', f'virtio-fs stat is {vf} us vs {ve} us on guest ext4 (--cache=never makes every lookup a round trip).')
+    for label, path in BUILD_CASES:
+        if get(r, path+'.error'):
+            add('critical', f'Build ({label}) failed: {get(r, path+".error")}; see log_tail in the JSON report.')
+    if get(r, 'vm.build.error'):
+        add('critical', f'Guest build setup failed: {get(r, "vm.build.error")}')
+    hw, ew, vw = (get(r, p+'.warm_s') for _, p in BUILD_CASES)
+    if hw and ew:
+        ratio = ew/hw
+        add('warn' if ratio > 1.5 else 'info',
+            f'Clean rebuild on the guest disk takes {ratio:.2f}x the host time ({ew} s vs {hw} s, '
+            f'{get(r, "build.cpus")} CPUs each): this is the VM cost for CPU-bound build work.')
+    if ew and vw and vw > ew*1.3:
+        add('warn', f'Building from /workspace (virtio-fs) is {vw/ew:.1f}x slower than from the guest disk; '
+                    'keep sources and build output on the guest disk and sync results out.')
+    en, vn = get(r, 'vm.build.ext4.noop_s'), get(r, 'vm.build.virtiofs.noop_s')
+    if en and vn and vn > en*2:
+        add('warn', f'Up-to-date checks on virtio-fs take {vn/en:.1f}x longer than on the guest disk (stat round trips).')
+    hc, ec = get(r, 'build.host.cold_s'), get(r, 'vm.build.ext4.cold_s')
+    if hc and hw and ec and ew and (ec-ew) > 2*max(hc-hw, 1) and ec-ew > 15:
+        add('warn', f'Dependency download costs {ec-ew:.0f} s in the guest vs {hc-hw:.0f} s on the host (slirp4netns); '
+                    'run one build in the builder VM before sealing so clones start with warm caches.')
+    hj, gj = get(r, 'build.host_java'), get(r, 'vm.build.java')
+    if hj and gj and re.search(r'"(\d+)', hj) and re.search(r'"(\d+)', gj) \
+            and re.search(r'"(\d+)', hj).group(1) != re.search(r'"(\d+)', gj).group(1):
+        add('note', f'Host and guest JDKs differ ({hj} vs {gj}); build ratios include that difference.')
     blame = g.get('blame') or []
     if blame:
         add('note', 'Slowest guest units: '+'; '.join(blame[:4]))
@@ -859,6 +1062,29 @@ def findings(r, base=None):
             if ratio > 3:
                 add('compare', f'{label}: {ratio:.1f}x worse than baseline ({fmt(v)} vs {fmt(b)} {unit}).')
     return out
+
+
+def build_table(r):
+    b = r.get('build')
+    if not isinstance(b, dict) or 'build_cmd' not in b:
+        return []
+    lines = ['', f'Build benchmark: {b.get("project")}  ({b.get("tool")}, {b.get("cpus")} CPUs; host '
+             f'{"pinned with taskset" if get(r, "build.host.pinned") else "unpinned"})',
+             f'  command: {b.get("build_cmd")}', '']
+    cases = [(label, path) for label, path in BUILD_CASES if isinstance(get(r, path), dict)]
+    lines.append(f'  {"phase":8}' + ''.join(f'{label:>24}' for label, _ in cases))
+    host = get(r, 'build.host', {})
+    for phase in ('cold', 'warm', 'noop'):
+        row = f'  {phase:8}'
+        for label, path in cases:
+            v, h = get(r, f'{path}.{phase}_s'), host.get(f'{phase}_s')
+            cell = '-' if v is None else f'{v:.1f} s'
+            if v is not None and h and path != 'build.host':
+                cell += f' ({v/h:.2f}x)'
+            row += f'{cell:>24}'
+        lines.append(row)
+    lines.append('  cold = first build incl. downloads; warm = rebuild after clean; noop = nothing to do')
+    return lines
 
 
 def report(r, base=None):
@@ -882,6 +1108,7 @@ def report(r, base=None):
                 ratio = b/v if unit in ('MB/s', 'Mbit/s') else v/b
             row += f' {fmt(b):>10} {fmt(ratio) if ratio else "-":>8}'
         lines.append(row)
+    lines += build_table(r)
     errors = [f'{k}: {v["error"]}' for k, v in r.items() if isinstance(v, dict) and 'error' in v]
     errors += [f'vm.network: {get(r, "vm.network.error")}'] if get(r, 'vm.network.error') else []
     if errors:
@@ -892,11 +1119,29 @@ def report(r, base=None):
     return '\n'.join(lines)
 
 
+def setup_build(a, workdir):
+    project = workdir/'project'
+    log(f'fetching build project {a.build_project} ...')
+    prepare_project(a.build_project, project)
+    build, clean, tool = build_commands(project, a)
+    m = re.search(r'(\d+)', a.jdk_package)
+    guest_jh = f'/usr/lib/jvm/java-{m.group(1)}-openjdk-amd64' if m else ''
+    host_jh = a.host_java_home or (guest_jh if guest_jh and Path(guest_jh, 'bin', 'javac').exists() else '')
+    java = str(Path(host_jh)/'bin'/'java') if host_jh else shutil.which('java')
+    spec = {'project': project, 'build_cmd': build, 'clean_cmd': clean, 'tool': tool, 'cpus': a.cpus,
+            'jdk_package': a.jdk_package, 'guest_java_home': guest_jh, 'host_java_home': host_jh,
+            'cases': a.build_cases, 'timeout': a.build_timeout}
+    return {'project': a.build_project, 'tool': tool, 'build_cmd': build, 'clean_cmd': clean, 'cpus': a.cpus,
+            'jdk_package': a.jdk_package, 'host_java_home': host_jh or None,
+            'host_java': java_version(java) if java else None, '_spec': spec}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--image', default='ubuntu', help='golden image name in VMSB_HOME (default: ubuntu)')
-    ap.add_argument('--cpus', type=int, default=2)
-    ap.add_argument('--memory', default='2G')
+    ap.add_argument('--cpus', type=int, help='guest vCPUs (default 2; build bench: up to 4)')
+    ap.add_argument('--memory', help='guest RAM (default 2G; build bench: 6G, or 4G if the host is short)')
+    ap.add_argument('--disk-size', help='guest disk (default: vmsb default; build bench: 32G)')
     ap.add_argument('--timeout', type=int, default=600, help='boot timeout in seconds (default 600)')
     ap.add_argument('--skip-vm', action='store_true', help='host-side measurements only')
     ap.add_argument('--skip-network', action='store_true', help='no DNS/download tests')
@@ -906,7 +1151,28 @@ def main():
     ap.add_argument('--output', help='JSON report path (default: ./vmsb-diagnose-HOST-TIME.json)')
     ap.add_argument('--compare', help='baseline JSON from another host (e.g. a native Linux run)')
     ap.add_argument('--report', help='only print the report for an existing JSON file')
+    g = ap.add_argument_group('build benchmark', 'Time a real Java build on the host, in the guest on its own disk, '
+                              'and in the guest from the virtio-fs workspace.')
+    g.add_argument('--build-bench', action='store_true', help='run the build benchmark')
+    g.add_argument('--build-only', action='store_true',
+                   help='build benchmark only: skip micro benchmarks and network tests (implies --build-bench)')
+    g.add_argument('--build-project', default=PETCLINIC,
+                   help='git URL or local directory; a local git repo is cloned at its committed HEAD (default: spring-petclinic)')
+    g.add_argument('--build-tool', choices=['gradle', 'maven'], help='prefer this tool when both exist (default: maven)')
+    g.add_argument('--build-cmd', help='custom build command, run in the project root')
+    g.add_argument('--clean-cmd', help='custom clean command (with --build-cmd)')
+    g.add_argument('--build-tests', action='store_true', help='include tests (gradle build / mvn package)')
+    g.add_argument('--build-cases', default='host,ext4,virtiofs', help='comma list of host, ext4, virtiofs')
+    g.add_argument('--jdk-package', default='openjdk-21-jdk-headless', help='guest apt JDK package')
+    g.add_argument('--host-java-home', help='host JDK (default: the same major version as --jdk-package if installed)')
+    g.add_argument('--build-timeout', type=int, default=3600, help='seconds per build phase')
     a = ap.parse_args()
+    a.build_bench = a.build_bench or a.build_only
+    if a.build_only:
+        a.skip_network = True
+    a.build_cases = [c.strip() for c in a.build_cases.split(',') if c.strip()]
+    if set(a.build_cases) - {'host', 'ext4', 'virtiofs'}:
+        sys.exit('--build-cases accepts host, ext4, virtiofs')
 
     base = json.loads(Path(a.compare).read_text()) if a.compare else None
     if a.report:
@@ -915,18 +1181,38 @@ def main():
     if os.getuid() == 0:
         sys.exit('run as your normal user, like vmsb itself')
 
-    r = {'meta': {'version': VERSION, 'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'args': vars(a)}}
+    r = {'meta': {'version': VERSION, 'time': time.strftime('%Y-%m-%dT%H:%M:%S%z')}}
     section(r, 'host', host_facts)
+    ncpu, avail = os.cpu_count() or 2, get(r, 'host.memory.MemAvailable_mib') or 0
+    if a.cpus is None:
+        a.cpus = max(2, min(4, ncpu-2)) if a.build_bench else 2
+    if a.memory is None:
+        a.memory = ('6G' if avail > 10240 else '4G') if a.build_bench else '2G'
+    if a.disk_size is None and a.build_bench:
+        a.disk_size = '32G'
+    r['meta']['args'] = dict(vars(a))
     if r['host'].get('kvm_dev'):
         section(r, 'kvm_probe', kvm_probe)
     vm = None if a.skip_vm else VMRun(a)
     workdir = vm.home if vm else Path(tempfile.mkdtemp(prefix='diag-host-', dir=REAL_DATA))
     try:
-        section(r, 'host_bench', host_bench, str(workdir))
+        if not a.build_only:
+            section(r, 'host_bench', host_bench, str(workdir))
         if not a.skip_network:
             r['network'] = {}
             section(r['network'], 'host', network_host, a.url)
             section(r['network'], 'slirp', network_slirp, a.url)
+        if a.build_bench:
+            section(r, 'build', setup_build, a, workdir)
+            spec = r['build'].pop('_spec', None)
+            if spec and 'host' in a.build_cases:
+                log(f'host build ({spec["cpus"]} CPUs) ...')
+                try:
+                    r['build']['host'] = host_build(spec['project'], workdir, spec)
+                except Exception as exc:
+                    r['build']['host'] = {'error': f'{type(exc).__name__}: {exc}'}
+            if vm and spec and set(a.build_cases) & {'ext4', 'virtiofs'}:
+                vm.build_spec = spec
         if vm:
             section(r, 'vm', vm.execute)
     except KeyboardInterrupt:

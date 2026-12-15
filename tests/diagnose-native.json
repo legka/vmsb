@@ -53,7 +53,13 @@
         "severity": "note",
         "message": "Slowest guest units: 2.191s docker.service; 2.036s cloud-init.service; 1.707s cloud-config.service; 1.474s systemd-networkd-wait-online.service"
       }
-    ]
+    ],
+    "build_run": {
+      "time": "2026-12-15T02:35:14+0200",
+      "vm_cpus": 4,
+      "vm_memory": "6G",
+      "note": "build and vm.build come from a separate --build-only run; other vm fields are from the 2 vCPU / 2G run"
+    }
   },
   "host": {
     "kernel": "7.0.0-44-generic",
@@ -413,6 +419,42 @@
       },
       "dns_max_ms": 134
     },
-    "stop_s": 1.987
+    "stop_s": 1.987,
+    "build": {
+      "setup_s": 36.0,
+      "java": "openjdk version \"21.0.13.1\" 2026-11-17",
+      "ext4": {
+        "copy_s": 0.4,
+        "cold_s": 53.43,
+        "clean_s": 2.7,
+        "warm_s": 10.78,
+        "noop_s": 8.22
+      },
+      "virtiofs": {
+        "copy_s": 0.02,
+        "cold_s": 60.23,
+        "clean_s": 3.46,
+        "warm_s": 16.34,
+        "noop_s": 12.57
+      }
+    }
+  },
+  "build": {
+    "project": "https://github.com/spring-projects/spring-petclinic.git",
+    "tool": "maven",
+    "build_cmd": "./mvnw -B -q -DskipTests package",
+    "clean_cmd": "./mvnw -B -q clean",
+    "cpus": 4,
+    "jdk_package": "openjdk-21-jdk-headless",
+    "host_java_home": "/usr/lib/jvm/java-21-openjdk-amd64",
+    "host_java": "openjdk version \"21.0.13.1\" 2026-11-17",
+    "host": {
+      "cpus": 4,
+      "pinned": true,
+      "cold_s": 48.93,
+      "clean_s": 2.19,
+      "warm_s": 8.94,
+      "noop_s": 7.32
+    }
   }
 }
