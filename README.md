@@ -251,6 +251,21 @@ vmsb logs dev
 vmsb ssh dev -- 'sudo cloud-init status --long'
 ```
 
+If VMs are slow (typically on WSL), measure where the time goes:
+
+```bash
+python3 scripts/diagnose.py --compare tests/diagnose-native.json
+```
+
+It records host facts (WSL/Hyper-V, KVM parameters, CPU mitigations, memory pressure,
+data filesystem, DNS). It also measures VM-exit cost with a tiny built-in KVM guest,
+which shows the nested-virtualization tax, and host disk/CPU/memory. Network is
+measured on the host, in a slirp4netns namespace, and in the guest. Finally, a
+throwaway VM boots in an isolated temporary `VMSB_HOME`, and the script records its
+boot phases, idle host CPU, and guest disk, virtio-fs and network. It prints a table
+with ratios against the native i7-6700K baseline, plus findings, and writes a JSON
+report. Use `--skip-vm` for host-only checks, and `--skip-network` offline.
+
 If `/dev/kvm` is absent or KVM VM creation fails, investigate Windows, firmware/CPU
 virtualization, nested virtualization policy, and the running WSL kernel. If TUN,
 KVM, or required iptables kernel features are absent, apt packages alone may not

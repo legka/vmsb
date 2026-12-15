@@ -1,0 +1,418 @@
+{
+  "meta": {
+    "version": 1,
+    "time": "2026-12-15T00:19:22+0200",
+    "args": {
+      "image": "ubuntu",
+      "cpus": 2,
+      "memory": "2G",
+      "timeout": 600,
+      "skip_vm": false,
+      "skip_network": false,
+      "no_workspace": false,
+      "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+      "keep": false,
+      "output": "/tmp/claude-1000/s/125056881898/scratchpad/native.json",
+      "compare": null,
+      "report": null
+    },
+    "findings": [
+      {
+        "severity": "note",
+        "message": "APIC virtualization is off (normal when nested); interrupts and timers cost extra exits."
+      },
+      {
+        "severity": "note",
+        "message": "vmscape mitigation issues IBPB on every exit to the userspace VMM; this alone costs several us per virtio notification."
+      },
+      {
+        "severity": "note",
+        "message": "Legacy IBRS mitigation (pre-eIBRS CPU) makes every kernel and VM entry/exit expensive."
+      },
+      {
+        "severity": "critical",
+        "message": "Host resolv.conf only lists ['127.0.0.53']; slirp4netns runs with --disable-host-loopback and cannot forward guest DNS to it."
+      },
+      {
+        "severity": "note",
+        "message": "Other VMMs running: {'cloud-hyperviso': 1}."
+      },
+      {
+        "severity": "warn",
+        "message": "Host 4k sync write takes 5.592 ms: fsync-heavy work (apt, dpkg, Docker) will crawl."
+      },
+      {
+        "severity": "warn",
+        "message": "Guest 4k sync write takes 17.327 ms: fsync-heavy work (apt, dpkg, Docker) will crawl."
+      },
+      {
+        "severity": "warn",
+        "message": "virtio-fs stat is 96 us vs 4 us on guest ext4 (--cache=never makes every lookup a round trip)."
+      },
+      {
+        "severity": "note",
+        "message": "Slowest guest units: 2.191s docker.service; 2.036s cloud-init.service; 1.707s cloud-config.service; 1.474s systemd-networkd-wait-online.service"
+      }
+    ]
+  },
+  "host": {
+    "kernel": "7.0.0-44-generic",
+    "machine": "x86_64",
+    "hostname": "native-i7-6700k",
+    "wsl": false,
+    "distro": "Ubuntu 24.04.5 LTS",
+    "cpu_model": "Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz",
+    "cpus_online": 8,
+    "cpu_flags": {
+      "hypervisor": false,
+      "vmx": true,
+      "svm": false,
+      "ept": true,
+      "vpid": true,
+      "npt": false,
+      "constant_tsc": true,
+      "nonstop_tsc": true,
+      "tsc_known_freq": false
+    },
+    "hypervisor_vendor": null,
+    "memory": {
+      "MemTotal_mib": 64256,
+      "MemAvailable_mib": 60847,
+      "Cached_mib": 5242,
+      "SwapTotal_mib": 8191,
+      "SwapFree_mib": 8191,
+      "AnonHugePages_mib": 1142
+    },
+    "pressure": {
+      "cpu_some_avg10": 0.0,
+      "cpu_full_avg10": 0.0,
+      "memory_some_avg10": 0.0,
+      "memory_full_avg10": 0.0,
+      "io_some_avg10": 0.0,
+      "io_full_avg10": 0.0
+    },
+    "loadavg": [
+      "0.25",
+      "0.38",
+      "0.20"
+    ],
+    "clocksource": "tsc",
+    "thp": "always [madvise] never",
+    "kvm_params": {
+      "kvm.allow_unsafe_mappings": "N",
+      "kvm.eager_page_split": "Y",
+      "kvm.enable_pmu": "Y",
+      "kvm.enable_virt_at_load": "Y",
+      "kvm.enable_vmware_backdoor": "N",
+      "kvm.flush_on_reuse": "N",
+      "kvm.force_emulation_prefix": "0",
+      "kvm.halt_poll_ns": "200000",
+      "kvm.halt_poll_ns_grow": "2",
+      "kvm.halt_poll_ns_grow_start": "10000",
+      "kvm.halt_poll_ns_shrink": "2",
+      "kvm.ignore_msrs": "N",
+      "kvm.lapic_timer_advance": "Y",
+      "kvm.min_timer_period_us": "200",
+      "kvm.mitigate_smt_rsb": "N",
+      "kvm.mmio_caching": "Y",
+      "kvm.nx_huge_pages": "Y",
+      "kvm.nx_huge_pages_recovery_period_ms": "0",
+      "kvm.nx_huge_pages_recovery_ratio": "60",
+      "kvm.pi_inject_timer": "0",
+      "kvm.report_ignored_msrs": "Y",
+      "kvm.tdp_mmu": "Y",
+      "kvm.tsc_tolerance_ppm": "250",
+      "kvm.vector_hashing": "Y",
+      "kvm_intel.allow_smaller_maxphyaddr": "N",
+      "kvm_intel.dump_invalid_vmcs": "N",
+      "kvm_intel.emulate_invalid_guest_state": "Y",
+      "kvm_intel.enable_apicv": "N",
+      "kvm_intel.enable_device_posted_irqs": "N",
+      "kvm_intel.enable_ipiv": "N",
+      "kvm_intel.enable_mediated_pmu": "N",
+      "kvm_intel.enable_shadow_vmcs": "Y",
+      "kvm_intel.enlightened_vmcs": "N",
+      "kvm_intel.ept": "Y",
+      "kvm_intel.eptad": "Y",
+      "kvm_intel.error_on_inconsistent_vmcs_config": "Y",
+      "kvm_intel.fasteoi": "Y",
+      "kvm_intel.flexpriority": "Y",
+      "kvm_intel.nested": "Y",
+      "kvm_intel.ple_gap": "128",
+      "kvm_intel.ple_window": "4096",
+      "kvm_intel.ple_window_grow": "2",
+      "kvm_intel.ple_window_max": "4294967295",
+      "kvm_intel.ple_window_shrink": "0",
+      "kvm_intel.pml": "Y",
+      "kvm_intel.preemption_timer": "Y",
+      "kvm_intel.sgx": "N",
+      "kvm_intel.tdx": "N",
+      "kvm_intel.unrestricted_guest": "Y",
+      "kvm_intel.vmentry_l1d_flush": "cond",
+      "kvm_intel.vnmi": "Y",
+      "kvm_intel.vpid": "Y",
+      "kvm_intel.warn_on_missed_cc": "N"
+    },
+    "kvm_dev": true,
+    "mitigations": {
+      "gather_data_sampling": "Vulnerable: No microcode",
+      "ghostwrite": "Not affected",
+      "indirect_target_selection": "Not affected",
+      "itlb_multihit": "KVM: Mitigation: Split huge pages",
+      "l1tf": "Mitigation: PTE Inversion; VMX: conditional cache flushes, SMT vulnerable",
+      "mds": "Mitigation: Clear CPU buffers; SMT vulnerable",
+      "meltdown": "Mitigation: PTI",
+      "mmio_stale_data": "Mitigation: Clear CPU buffers; SMT vulnerable",
+      "old_microcode": "Not affected",
+      "reg_file_data_sampling": "Not affected",
+      "retbleed": "Mitigation: IBRS",
+      "spec_rstack_overflow": "Not affected",
+      "spec_store_bypass": "Mitigation: Speculative Store Bypass disabled via prctl",
+      "spectre_v1": "Mitigation: usercopy/swapgs barriers and __user pointer sanitization",
+      "spectre_v2": "Mitigation: IBRS; IBPB: conditional; STIBP: conditional; RSB filling; PBRSB-eIBRS: Not affected; BHI: Not affected",
+      "srbds": "Mitigation: Microcode",
+      "tsa": "Not affected",
+      "tsx_async_abort": "Mitigation: TSX disabled",
+      "vmscape": "Mitigation: IBPB before exit to userspace"
+    },
+    "cmdline": "BOOT_IMAGE=/boot/vmlinuz-7.0.0-44-generic root=UUID=<redacted> ro quiet splash",
+    "kernel_log_source": "journalctl -k -b --no-pager -q -o cat",
+    "kernel_log_kvm": [
+      "tsc: Detected 4000.000 MHz processor",
+      "tsc: Detected 3999.984 MHz TSC",
+      "TSC deadline timer available",
+      "clocksource: refined-jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1910969940391419 ns",
+      "clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1911260446275000 ns",
+      "clocksource: hpet: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 79635855245 ns",
+      "clocksource: tsc-early: mask: 0xffffffffffffffff max_cycles: 0x73509d9fa88, max_idle_ns: 881590914879 ns",
+      "clocksource: Switched to clocksource tsc-early",
+      "clocksource: acpi_pm: mask: 0xffffff max_cycles: 0xffffff, max_idle_ns: 2085701024 ns",
+      "tsc: Refined TSC clocksource calibration: 4007.999 MHz",
+      "clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x39c5e149d3a, max_idle_ns: 440795336434 ns",
+      "clocksource: Switched to clocksource tsc",
+      "kvm_intel: L1TF CPU bug present and SMT on, data leak possible. See CVE-2018-3646 and https://www.kernel.org/doc/html/latest/admin-guide/hw-vuln/l1tf.html for details."
+    ],
+    "evmcs": false,
+    "other_vmms_running": {
+      "cloud-hyperviso": 1
+    },
+    "data_dir": {
+      "configured": "/home/oleg/.local/share/vmsb",
+      "resolved": "/home/oleg/github/legka/vmsb/.state/local",
+      "mountpoint": "/",
+      "fstype": "ext4",
+      "source": "/dev/nvme0n1p2"
+    },
+    "checkout": {
+      "path": "/home/oleg/github/legka/vmsb",
+      "mountpoint": "/",
+      "fstype": "ext4",
+      "source": "/dev/nvme0n1p2"
+    },
+    "resolv_conf": {
+      "nameservers": [
+        "127.0.0.53"
+      ],
+      "symlink": "/run/systemd/resolve/stub-resolv.conf",
+      "loopback_only": true
+    }
+  },
+  "kvm_probe": {
+    "io_exit_ns": 9260,
+    "cpuid_exit_ns": 1182,
+    "guest_loop_ns": 0.283
+  },
+  "host_bench": {
+    "cpu_loop_s": 0.825,
+    "steal_ticks": 0,
+    "clock_gettime_ns": 145.6,
+    "shm_cold_mbps": 3703.0,
+    "shm_warm_mbps": 3683.1,
+    "disk": {
+      "seq_write_mbps": 785.1,
+      "seq_read_mbps": 1522.2,
+      "dsync_4k_ms": 5.592
+    },
+    "small_files": {
+      "create_us": 56,
+      "stat_us": 3,
+      "read_us": 20,
+      "delete_us": 13
+    }
+  },
+  "network": {
+    "host": {
+      "dns_ms": {
+        "archive.ubuntu.com": 52,
+        "security.ubuntu.com": 138,
+        "nxdomain": 24
+      },
+      "nameservers": [
+        "127.0.0.53"
+      ],
+      "download": {
+        "http": "206",
+        "dns_s": 0.046,
+        "connect_s": 0.086,
+        "tls_s": 0.135,
+        "ttfb_s": 0.178,
+        "total_s": 3.431,
+        "mbps": 78.2
+      },
+      "dns_max_ms": 138
+    },
+    "slirp": {
+      "dns_ms": {
+        "archive.ubuntu.com": 7,
+        "security.ubuntu.com": 6,
+        "nxdomain": 21
+      },
+      "nameservers": [
+        "10.0.2.3"
+      ],
+      "download": {
+        "http": "206",
+        "dns_s": 0.002,
+        "connect_s": 0.041,
+        "tls_s": 0.091,
+        "ttfb_s": 0.133,
+        "total_s": 3.494,
+        "mbps": 76.8
+      },
+      "dns_max_ms": 7,
+      "namespace_total_s": 3.71
+    }
+  },
+  "vm": {
+    "cpus": 2,
+    "memory": "2G",
+    "image": {
+      "name": "ubuntu",
+      "path": "/home/oleg/github/legka/vmsb/.state/local/images/ubuntu-migrated-20261206.qcow2",
+      "mountpoint": "/",
+      "fstype": "ext4",
+      "source": "/dev/nvme0n1p2"
+    },
+    "create_s": 0.191,
+    "timeline": {
+      "start_cmd_return_s": 0.116,
+      "vmm_process_s": 0.446,
+      "ssh_first_s": 13.364,
+      "pre_kernel_s": 1.906,
+      "pre_kernel_uncertainty_s": 0.222,
+      "ready_s": 15.352,
+      "serial": {
+        "first_output": 0.753,
+        "kernel": 1.907,
+        "cloud_init": 6.994
+      },
+      "firmware_bootloader_s": 1.46
+    },
+    "ssh_rtt_ms": 342.3,
+    "guest": {
+      "kernel": "6.8.0-155-generic",
+      "nproc": "2",
+      "clocksource": "tsc",
+      "hypervisor": "KVM",
+      "analyze": "Startup finished in 2.349s (kernel) + 10.608s (userspace) = 12.958s",
+      "blame": [
+        "2.191s docker.service",
+        "2.036s cloud-init.service",
+        "1.707s cloud-config.service",
+        "1.474s systemd-networkd-wait-online.service",
+        "1.393s cloud-init-local.service",
+        "1.169s snapd.seeded.service",
+        "1.158s snapd.service",
+        "1.049s apport.service",
+        "960ms containerd.service",
+        "822ms dev-vda1.device",
+        "711ms rsyslog.service",
+        "573ms dpkg-db-backup.service"
+      ],
+      "cloudinit": [
+        "00.60500s (init-network/config-growpart)",
+        "00.56600s (init-network/config-ssh)",
+        "00.36900s (modules-config/config-grub_dpkg)",
+        "00.27100s (init-network/config-mounts)",
+        "00.09500s (init-network/config-resizefs)",
+        "00.09100s (modules-final/config-scripts_user)",
+        "00.07100s (init-network/config-users_groups)",
+        "00.05400s (modules-final/config-keys_to_console)",
+        "00.03800s (init-network/check-cache)",
+        "00.03700s (init-local/search-NoCloud)"
+      ],
+      "dmesg": [
+        "[    0.000000] DMI: Cloud Hypervisor cloud-hypervisor, BIOS 0",
+        "[    0.000000] Hypervisor detected: KVM",
+        "[    0.000000] kvm-clock: Using msrs 4b564d01 and 4b564d00",
+        "[    0.000000] kvm-clock: using sched offset of 1493388865 cycles",
+        "[    0.000002] clocksource: kvm-clock: mask: 0xffffffffffffffff max_cycles: 0x1cd42e4dffb, max_idle_ns: 881590591483 ns",
+        "[    0.000004] tsc: Detected 4007.996 MHz processor",
+        "[    0.005155] TSC deadline timer available",
+        "[    0.005199] clocksource: refined-jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1910969940391419 ns",
+        "[    0.188150] clocksource: tsc-early: mask: 0xffffffffffffffff max_cycles: 0x39c5ded8016, max_idle_ns: 440795406786 ns",
+        "[    0.191388] SRBDS: Unknown: Dependent on hypervisor status",
+        "[    0.191388] GDS: Unknown: Dependent on hypervisor status",
+        "[    0.208485] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 1911260446275000 ns",
+        "[    0.388474] clocksource: Switched to clocksource kvm-clock",
+        "[    0.406321] clocksource: acpi_pm: mask: 0xffffff max_cycles: 0xffffff, max_idle_ns: 2085701024 ns",
+        "[    0.450682] clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x39c5ded8016, max_idle_ns: 440795406786 ns",
+        "[    0.453980] clocksource: Switched to clocksource tsc"
+      ],
+      "boot_kernel_s": 2.349,
+      "boot_userspace_s": 10.608
+    },
+    "idle_vmm_cpu_pct": 2.2,
+    "idle_service_cpu_pct": 2.2,
+    "bench": {
+      "cpu_loop_s": 0.84,
+      "steal_ticks": 5,
+      "clock_gettime_ns": 144.5,
+      "shm_cold_mbps": 919.1,
+      "shm_warm_mbps": 3368.1,
+      "disk": {
+        "seq_write_mbps": 362.5,
+        "seq_read_mbps": 1121.0,
+        "dsync_4k_ms": 17.327
+      },
+      "small_files_ext4": {
+        "create_us": 59,
+        "stat_us": 4,
+        "read_us": 27,
+        "delete_us": 14
+      },
+      "small_files_virtiofs": {
+        "create_us": 270,
+        "stat_us": 96,
+        "read_us": 362,
+        "delete_us": 122
+      },
+      "virtiofs_disk": {
+        "seq_write_mbps": 833.4,
+        "seq_read_mbps": 1067.7,
+        "dsync_4k_ms": 5.945
+      }
+    },
+    "network": {
+      "dns_ms": {
+        "archive.ubuntu.com": 134,
+        "security.ubuntu.com": 59,
+        "nxdomain": 27
+      },
+      "nameservers": [
+        "127.0.0.53"
+      ],
+      "download": {
+        "http": "206",
+        "dns_s": 0.049,
+        "connect_s": 0.091,
+        "tls_s": 0.149,
+        "ttfb_s": 0.191,
+        "total_s": 3.375,
+        "mbps": 79.5
+      },
+      "dns_max_ms": 134
+    },
+    "stop_s": 1.987
+  }
+}
